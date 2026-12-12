@@ -1,0 +1,402 @@
+[
+  {
+    "id": "R0001",
+    "name": "Aryan Maharaj",
+    "city": "Bengaluru",
+    "amount_inr": 1750,
+    "status": "pending",
+    "created_on": "2026-07-27"
+  },
+  {
+    "id": "R0002",
+    "name": "Harsh Chahal",
+    "city": "Pune",
+    "amount_inr": 11900,
+    "status": "active",
+    "created_on": "2026-09-27"
+  },
+  {
+    "id": "R0003",
+    "name": "Ayushman Chander",
+    "city": "Bengaluru",
+    "amount_inr": 35100,
+    "status": "new",
+    "created_on": "2026-07-22"
+  },
+  {
+    "id": "R0004",
+    "name": "Rushil Saini",
+    "city": "Jaipur",
+    "amount_inr": 22100,
+    "status": "new",
+    "created_on": "2026-07-22"
+  },
+  {
+    "id": "R0005",
+    "name": "Abeer Dutta",
+    "city": "Hyderabad",
+    "amount_inr": 5250,
+    "status": "active",
+    "created_on": "2026-10-16"
+  },
+  {
+    "id": "R0006",
+    "name": "Arunima Dugal",
+    "city": "Pune",
+    "amount_inr": 26350,
+    "status": "new",
+    "created_on": "2026-07-21"
+  },
+  {
+    "id": "R0007",
+    "name": "Harsh Chanda",
+    "city": "Kochi",
+    "amount_inr": 10650,
+    "status": "closed",
+    "created_on": "2026-08-20"
+  },
+  {
+    "id": "R0008",
+    "name": "Hemangini Lalla",
+    "city": "Pune",
+    "amount_inr": 23450,
+    "status": "pending",
+    "created_on": "2026-11-05"
+  },
+  {
+    "id": "R0009",
+    "name": "Jeet Radhakrishnan",
+    "city": "Hyderabad",
+    "amount_inr": 39350,
+    "status": "active",
+    "created_on": "2026-06-27"
+  },
+  {
+    "id": "R0010",
+    "name": "Janaki Handa",
+    "city": "Vijayawada",
+    "amount_inr": 17900,
+    "status": "pending",
+    "created_on": "2026-10-17"
+  },
+  {
+    "id": "R0011",
+    "name": "Vedant Mann",
+    "city": "Chennai",
+    "amount_inr": 11500,
+    "status": "pending",
+    "created_on": "2026-12-07"
+  },
+  {
+    "id": "R0012",
+    "name": "Harrison Rai",
+    "city": "Bengaluru",
+    "amount_inr": 5200,
+    "status": "closed",
+    "created_on": "2026-08-02"
+  },
+  {
+    "id": "R0013",
+    "name": "Nicholas Prabhakar",
+    "city": "Bengaluru",
+    "amount_inr": 18850,
+    "status": "pending",
+    "created_on": "2026-08-15"
+  },
+  {
+    "id": "R0014",
+    "name": "Ekbal Garg",
+    "city": "Jaipur",
+    "amount_inr": 14000,
+    "status": "new",
+    "created_on": "2026-09-17"
+  },
+  {
+    "id": "R0015",
+    "name": "Nihal Shere",
+    "city": "Visakhapatnam",
+    "amount_inr": 27950,
+    "status": "new",
+    "created_on": "2026-08-20"
+  },
+  {
+    "id": "R0016",
+    "name": "Ekta Bhalla",
+    "city": "Vijayawada",
+    "amount_inr": 4500,
+    "status": "pending",
+    "created_on": "2026-07-24"
+  },
+  {
+    "id": "R0017",
+    "name": "Diya Rattan",
+    "city": "Jaipur",
+    "amount_inr": 45800,
+    "status": "pending",
+    "created_on": "2026-07-31"
+  },
+  {
+    "id": "R0018",
+    "name": "Divya Kala",
+    "city": "Jaipur",
+    "amount_inr": 10300,
+    "status": "new",
+    "created_on": "2026-10-08"
+  },
+  {
+    "id": "R0019",
+    "name": "Tara Dhar",
+    "city": "Hyderabad",
+    "amount_inr": 34350,
+    "status": "active",
+    "created_on": "2026-07-30"
+  },
+  {
+    "id": "R0020",
+    "name": "Adya Sangha",
+    "city": "Mumbai",
+    "amount_inr": 4550,
+    "status": "active",
+    "created_on": "2026-11-21"
+  },
+  {
+    "id": "R0021",
+    "name": "Janaki Kanda",
+    "city": "Bengaluru",
+    "amount_inr": 19950,
+    "status": "pending",
+    "created_on": "2026-12-09"
+  },
+  {
+    "id": "R0022",
+    "name": "Yashodhara Tak",
+    "city": "Visakhapatnam",
+    "amount_inr": 33000,
+    "status": "pending",
+    "created_on": "2026-06-29"
+  },
+  {
+    "id": "R0023",
+    "name": "Imaran Dua",
+    "city": "Chennai",
+    "amount_inr": 19450,
+    "status": "pending",
+    "created_on": "2026-10-03"
+  },
+  {
+    "id": "R0024",
+    "name": "Devansh Rajan",
+    "city": "Pune",
+    "amount_inr": 34800,
+    "status": "pending",
+    "created_on": "2026-08-20"
+  },
+  {
+    "id": "R0025",
+    "name": "Zayan Apte",
+    "city": "Bengaluru",
+    "amount_inr": 31650,
+    "status": "active",
+    "created_on": "2026-10-13"
+  },
+  {
+    "id": "R0026",
+    "name": "Amara Oak",
+    "city": "Kochi",
+    "amount_inr": 37800,
+    "status": "active",
+    "created_on": "2026-07-03"
+  },
+  {
+    "id": "R0027",
+    "name": "Nakul Setty",
+    "city": "Chennai",
+    "amount_inr": 24150,
+    "status": "closed",
+    "created_on": "2026-06-13"
+  },
+  {
+    "id": "R0028",
+    "name": "Xiti Gokhale",
+    "city": "Mumbai",
+    "amount_inr": 47850,
+    "status": "active",
+    "created_on": "2026-09-12"
+  },
+  {
+    "id": "R0029",
+    "name": "Chanchal Tripathi",
+    "city": "Delhi",
+    "amount_inr": 43650,
+    "status": "new",
+    "created_on": "2026-09-30"
+  },
+  {
+    "id": "R0030",
+    "name": "Kashvi Edwin",
+    "city": "Pune",
+    "amount_inr": 42550,
+    "status": "new",
+    "created_on": "2026-09-18"
+  },
+  {
+    "id": "R0031",
+    "name": "Ekiya Suresh",
+    "city": "Delhi",
+    "amount_inr": 21000,
+    "status": "pending",
+    "created_on": "2026-06-16"
+  },
+  {
+    "id": "R0032",
+    "name": "Damyanti Khatri",
+    "city": "Bengaluru",
+    "amount_inr": 11300,
+    "status": "pending",
+    "created_on": "2026-06-23"
+  },
+  {
+    "id": "R0033",
+    "name": "Frederick Sunder",
+    "city": "Pune",
+    "amount_inr": 34050,
+    "status": "closed",
+    "created_on": "2026-11-06"
+  },
+  {
+    "id": "R0034",
+    "name": "Kabir Soman",
+    "city": "Vijayawada",
+    "amount_inr": 45750,
+    "status": "closed",
+    "created_on": "2026-11-30"
+  },
+  {
+    "id": "R0035",
+    "name": "Alka Wable",
+    "city": "Chennai",
+    "amount_inr": 14050,
+    "status": "active",
+    "created_on": "2026-11-17"
+  },
+  {
+    "id": "R0036",
+    "name": "Siddharth Zacharia",
+    "city": "Pune",
+    "amount_inr": 38600,
+    "status": "pending",
+    "created_on": "2026-10-26"
+  },
+  {
+    "id": "R0037",
+    "name": "Devika Rastogi",
+    "city": "Jaipur",
+    "amount_inr": 22400,
+    "status": "closed",
+    "created_on": "2026-12-09"
+  },
+  {
+    "id": "R0038",
+    "name": "Raksha Varughese",
+    "city": "Delhi",
+    "amount_inr": 11700,
+    "status": "active",
+    "created_on": "2026-09-02"
+  },
+  {
+    "id": "R0039",
+    "name": "Umang Bhatt",
+    "city": "Kochi",
+    "amount_inr": 25750,
+    "status": "new",
+    "created_on": "2026-08-12"
+  },
+  {
+    "id": "R0040",
+    "name": "Thomas Amble",
+    "city": "Hyderabad",
+    "amount_inr": 44550,
+    "status": "new",
+    "created_on": "2026-06-25"
+  },
+  {
+    "id": "R0041",
+    "name": "Veer Bir",
+    "city": "Chennai",
+    "amount_inr": 32600,
+    "status": "active",
+    "created_on": "2026-11-22"
+  },
+  {
+    "id": "R0042",
+    "name": "Ekavir Varkey",
+    "city": "Vijayawada",
+    "amount_inr": 31000,
+    "status": "new",
+    "created_on": "2026-07-25"
+  },
+  {
+    "id": "R0043",
+    "name": "Tanish Zacharia",
+    "city": "Vijayawada",
+    "amount_inr": 20000,
+    "status": "closed",
+    "created_on": "2026-07-06"
+  },
+  {
+    "id": "R0044",
+    "name": "Xavier Solanki",
+    "city": "Kochi",
+    "amount_inr": 13350,
+    "status": "new",
+    "created_on": "2026-11-05"
+  },
+  {
+    "id": "R0045",
+    "name": "Girindra Chatterjee",
+    "city": "Bengaluru",
+    "amount_inr": 35400,
+    "status": "pending",
+    "created_on": "2026-10-09"
+  },
+  {
+    "id": "R0046",
+    "name": "Pallavi Roy",
+    "city": "Delhi",
+    "amount_inr": 6200,
+    "status": "pending",
+    "created_on": "2026-09-05"
+  },
+  {
+    "id": "R0047",
+    "name": "Guneet Bhat",
+    "city": "Vijayawada",
+    "amount_inr": 8550,
+    "status": "closed",
+    "created_on": "2026-08-24"
+  },
+  {
+    "id": "R0048",
+    "name": "Ikbal Kothari",
+    "city": "Hyderabad",
+    "amount_inr": 49300,
+    "status": "pending",
+    "created_on": "2026-07-17"
+  },
+  {
+    "id": "R0049",
+    "name": "Logan Sami",
+    "city": "Kochi",
+    "amount_inr": 39500,
+    "status": "active",
+    "created_on": "2026-07-16"
+  },
+  {
+    "id": "R0050",
+    "name": "Zaid Borra",
+    "city": "Kochi",
+    "amount_inr": 47200,
+    "status": "new",
+    "created_on": "2026-08-31"
+  }
+]

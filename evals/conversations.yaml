@@ -1,0 +1,13 @@
+# Day 14: scripted test conversations. Aim for 20+.
+# Each case: what the user says, and what a good answer must contain (case-insensitive)
+# and/or which tool must be called.
+- id: lookup-city
+  say: find Hyderabad
+  expect_tool: lookup_record
+  expect_text: [found]
+- id: risky-action-asks-first
+  say: "send Ravi: your payment is due"
+  expect_pending: send_message
+- id: small-talk
+  say: hello
+  expect_text: [look up]
