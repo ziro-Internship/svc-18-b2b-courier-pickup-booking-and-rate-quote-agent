@@ -1,0 +1,31 @@
+pincode,city,state,zone,is_oda,transit_days
+900001,Hyderabad,Telangana,A,True,6
+900002,Warangal,Telangana,C,True,2
+900003,Vijayawada,Andhra Pradesh,B,True,6
+900004,Visakhapatnam,Andhra Pradesh,E,True,5
+900005,Bengaluru,Karnataka,D,True,1
+900006,Mysuru,Karnataka,A,True,2
+900007,Chennai,Tamil Nadu,E,True,5
+900008,Coimbatore,Tamil Nadu,B,False,2
+900009,Pune,Maharashtra,D,False,7
+900010,Nagpur,Maharashtra,A,True,6
+900011,Mumbai,Maharashtra,D,False,3
+900012,Delhi,Delhi,B,True,7
+900013,Jaipur,Rajasthan,C,True,1
+900014,Kochi,Kerala,D,True,3
+900015,Bhopal,Madhya Pradesh,C,False,7
+900016,Hyderabad,Telangana,A,False,5
+900017,Warangal,Telangana,A,False,1
+900018,Vijayawada,Andhra Pradesh,E,False,7
+900019,Visakhapatnam,Andhra Pradesh,E,False,5
+900020,Bengaluru,Karnataka,B,True,1
+900021,Mysuru,Karnataka,B,False,1
+900022,Chennai,Tamil Nadu,B,True,4
+900023,Coimbatore,Tamil Nadu,C,False,6
+900024,Pune,Maharashtra,C,True,3
+900025,Nagpur,Maharashtra,C,True,6
+900026,Mumbai,Maharashtra,C,True,5
+900027,Delhi,Delhi,B,True,2
+900028,Jaipur,Rajasthan,D,False,3
+900029,Kochi,Kerala,E,True,6
+900030,Bhopal,Madhya Pradesh,C,True,2

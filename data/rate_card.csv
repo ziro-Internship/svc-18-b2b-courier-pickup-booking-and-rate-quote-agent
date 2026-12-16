@@ -1,0 +1,6 @@
+zone,min_weight_kg,base_rate_inr,additional_weight_kg,additional_rate_inr,fuel_surcharge_percent,cod_fee_percent,gst_percent
+A,0.5,40,0.5,20,10,2,18
+B,0.5,50,0.5,22,10,2,18
+C,0.5,60,0.5,25,12,2,18
+D,0.5,70,0.5,28,12,2,18
+E,0.5,85,0.5,35,15,2,18
