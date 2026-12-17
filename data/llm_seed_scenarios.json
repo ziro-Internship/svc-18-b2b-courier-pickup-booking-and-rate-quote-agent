@@ -1,0 +1,184 @@
+{
+  "dataset": "SVC-18 synthetic courier booking scenarios",
+  "schema_version": 1,
+  "currency_symbol": "₹",
+  "currency_code": "INR",
+  "generation": {
+    "method": "manually drafted ChatGPT-assisted seed templates plus Faker fields",
+    "llm_api_used": false,
+    "faker_locale": "en_IN",
+    "seed": 42,
+    "reference_date": "2026-12-17",
+    "disclaimer": "Entirely fictional test data. Fictional pincodes are not verified serviceable; no real address or customer is represented."
+  },
+  "scenarios": [
+    {
+      "scenario_id": "SCN-001",
+      "business": {
+        "business_name": "Kapoor and Sons",
+        "contact_name": "Aryan Maharaj"
+      },
+      "destination": {
+        "city": "Hyderabad",
+        "state": "Telangana",
+        "pincode": "900001"
+      },
+      "parcel": {
+        "description": "printed product catalogues",
+        "weight_kg": 2.4
+      },
+      "cod": false,
+      "cod_amount_inr": 0,
+      "pickup_requirement": "weekday morning pickup; keep cartons upright",
+      "requested_pickup_date": "2026-12-18",
+      "seed_source": "ChatGPT-assisted manual seed; no API call"
+    },
+    {
+      "scenario_id": "SCN-002",
+      "business": {
+        "business_name": "Balan Inc",
+        "contact_name": "Gagan Sami"
+      },
+      "destination": {
+        "city": "Pune",
+        "state": "Maharashtra",
+        "pincode": "900009"
+      },
+      "parcel": {
+        "description": "non-fragile cotton apparel samples",
+        "weight_kg": 1.2
+      },
+      "cod": true,
+      "cod_amount_inr": 1850,
+      "pickup_requirement": "afternoon pickup; call the fictional office contact on arrival",
+      "requested_pickup_date": "2026-12-19",
+      "seed_source": "ChatGPT-assisted manual seed; no API call"
+    },
+    {
+      "scenario_id": "SCN-003",
+      "business": {
+        "business_name": "Bala, Issac and Saini",
+        "contact_name": "Viraj Tiwari"
+      },
+      "destination": {
+        "city": "Chennai",
+        "state": "Tamil Nadu",
+        "pincode": "900007"
+      },
+      "parcel": {
+        "description": "sealed replacement filter units",
+        "weight_kg": 4.0
+      },
+      "cod": false,
+      "cod_amount_inr": 0,
+      "pickup_requirement": "morning pickup; handle as ordinary non-hazardous goods",
+      "requested_pickup_date": "2026-12-18",
+      "seed_source": "ChatGPT-assisted manual seed; no API call"
+    },
+    {
+      "scenario_id": "SCN-004",
+      "business": {
+        "business_name": "Dutta Ltd",
+        "contact_name": "Saumya Mall"
+      },
+      "destination": {
+        "city": "Bengaluru",
+        "state": "Karnataka",
+        "pincode": "900005"
+      },
+      "parcel": {
+        "description": "small electronic accessories, no batteries",
+        "weight_kg": 0.8
+      },
+      "cod": true,
+      "cod_amount_inr": 3200,
+      "pickup_requirement": "afternoon pickup; secure the small carton",
+      "requested_pickup_date": "2026-12-20",
+      "seed_source": "ChatGPT-assisted manual seed; no API call"
+    },
+    {
+      "scenario_id": "SCN-005",
+      "business": {
+        "business_name": "Kale LLC",
+        "contact_name": "Harini Mall"
+      },
+      "destination": {
+        "city": "Jaipur",
+        "state": "Rajasthan",
+        "pincode": "900013"
+      },
+      "parcel": {
+        "description": "paper stationery bundles",
+        "weight_kg": 6.5
+      },
+      "cod": false,
+      "cod_amount_inr": 0,
+      "pickup_requirement": "morning pickup; two manageable cartons",
+      "requested_pickup_date": "2026-12-19",
+      "seed_source": "ChatGPT-assisted manual seed; no API call"
+    },
+    {
+      "scenario_id": "SCN-006",
+      "business": {
+        "business_name": "Parmer LLC",
+        "contact_name": "George Rai"
+      },
+      "destination": {
+        "city": "Kochi",
+        "state": "Kerala",
+        "pincode": "900014"
+      },
+      "parcel": {
+        "description": "boxed kitchenware samples",
+        "weight_kg": 3.1
+      },
+      "cod": true,
+      "cod_amount_inr": 2450,
+      "pickup_requirement": "afternoon pickup; mark cartons as fragile",
+      "requested_pickup_date": "2026-12-21",
+      "seed_source": "ChatGPT-assisted manual seed; no API call"
+    },
+    {
+      "scenario_id": "SCN-007",
+      "business": {
+        "business_name": "Dash, Radhakrishnan and Brar",
+        "contact_name": "Caleb Sharaf"
+      },
+      "destination": {
+        "city": "Delhi",
+        "state": "Delhi",
+        "pincode": "900012"
+      },
+      "parcel": {
+        "description": "business documents in a tamper-evident envelope",
+        "weight_kg": 0.3
+      },
+      "cod": false,
+      "cod_amount_inr": 0,
+      "pickup_requirement": "morning pickup; envelope only",
+      "requested_pickup_date": "2026-12-18",
+      "seed_source": "ChatGPT-assisted manual seed; no API call"
+    },
+    {
+      "scenario_id": "SCN-008",
+      "business": {
+        "business_name": "Boase, Bath and Kari",
+        "contact_name": "Janaki Handa"
+      },
+      "destination": {
+        "city": "Visakhapatnam",
+        "state": "Andhra Pradesh",
+        "pincode": "900004"
+      },
+      "parcel": {
+        "description": "sealed industrial fastener sample packs",
+        "weight_kg": 8.0
+      },
+      "cod": true,
+      "cod_amount_inr": 5100,
+      "pickup_requirement": "afternoon pickup; one labeled carton",
+      "requested_pickup_date": "2026-12-22",
+      "seed_source": "ChatGPT-assisted manual seed; no API call"
+    }
+  ]
+}

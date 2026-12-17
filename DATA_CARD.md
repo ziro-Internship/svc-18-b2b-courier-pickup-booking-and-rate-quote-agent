@@ -1,110 +1,42 @@
-# Data Card – SVC-18 B2B Courier Pickup Booking & Rate Quote Agent
+# Data Card — SVC-18 B2B Courier Pickup Booking & Rate Quote Agent
 
-## 1. Dataset Overview
+## Dataset overview
 
-This project uses synthetic data to support a B2B courier pickup booking and rate quotation agent.
+This repository contains four small, fictional datasets for local development and demonstrations of courier rate quoting and pickup booking. Existing CSV schemas are retained. The generator creates 30 pincode rows, 5 rate-card rows, and 14 pickup-slot rows, plus 8 booking scenario records in JSON.
 
-The datasets help the agent check pincode serviceability, identify courier zones, calculate estimated shipping charges, and find available pickup slots.
+## Dataset descriptions
 
-No real customer database or live customer addresses are used.
+| File | Records | Contents |
+| --- | ---: | --- |
+| `data/pincodes.csv` | 30 | Fictional six-digit identifiers, Indian city/state context, mock zone, simulated ODA flag, and estimated transit days. |
+| `data/rate_card.csv` | 5 | Fictional rates for zones A–E, INR base and additional-weight rates, and mock surcharge/tax percentages. |
+| `data/pickup_slots.csv` | 14 | Seven dates with two time windows per day, simulated capacity, bookings, and availability status. |
+| `data/llm_seed_scenarios.json` | 8 | Fictional B2B shipment requests with synthetic business/contact names, destination references, parcel descriptions and weights, COD amounts, and pickup requirements. |
 
-## 2. Data Generation Method
+The CSV schemas are documented in `DATA_SCHEMA.md`. In particular, rate calculation belongs in Python; the LLM should not independently calculate prices.
 
-The datasets were generated using Python and the Faker library.
+## Generation methodology
 
-- Faker was configured with the Indian locale (`en_IN`).
-- Python's random module was used to generate reproducible sample values.
-- All records are mock data created for development and testing.
-- No real customer information was collected or imported.
+Run `python scripts/generate_synthetic_data.py`. The script writes the three established CSV files and the scenario JSON in the repository's `data/` folder. It validates record counts, required zones, unique identifiers, pincode-to-scenario city/state consistency, weights, COD amounts, and pickup capacity/status before writing. `--validate-only` checks the existing outputs without regenerating them.
 
-## 3. Dataset Details
+Generation uses Python's `random.Random` and a Faker instance seeded with the same configurable seed (default `42`). The `en_IN` Faker locale produces fictional Indian-style contact and business names. Pickup dates default to the current date; pass the same `--start-date YYYY-MM-DD` along with the same seed to reproduce the same complete output across different days. No network connection, paid service, API key, or external data source is used.
 
-### A. Pincodes
+## LLM-assisted seed-generation process
 
-File: `data/pincodes.csv`
+The eight courier request templates in `scripts/generate_synthetic_data.py` were manually drafted with ChatGPT assistance, then stored as local seed scenarios. This is a human-reviewed, LLM-assisted seed-generation process, not an automated LLM integration: the generator does not call ChatGPT or any other LLM API. During generation Faker supplies the fictional business and contact names, and Python adds the requested dates. The JSON metadata explicitly records `llm_api_used: false` and the source of the templates.
 
-Records: 30
+## Data limitations
 
-Columns:
+- All pincode-like values use the `900001`–`900030` fictional range. They are mock identifiers, not claims of valid or serviceable Indian pincodes.
+- City and state names supply familiar Indian geographic context only. No street, building, landmark, or other real address is included.
+- Faker names and company names are generated examples and could coincidentally resemble real people or businesses; they are not intended to identify anyone.
+- Zones, ODA values, transit estimates, rates, surcharge percentages, GST values, pickup dates, capacities, and booked counts are invented for testing. They do not represent a courier provider's policy, legal/tax guidance, availability, or actual prices.
+- Scenarios cover a small set of ordinary parcel requests. They do not model all restricted goods, dimensions, volumetric weight, real operational exceptions, or carrier-specific rules.
 
-- pincode
-- city
-- state
-- zone
-- is_oda
-- transit_days
+## Privacy and synthetic-data disclaimer
 
-Purpose: Provides mock pincode, zone, and delivery information for serviceability checks.
+These files are synthetic test data. No real customer information, customer database, real address, phone number, email address, or API key is used or included. Do not use this data to make real bookings or infer actual service coverage. Treat any coincidental name similarity as accidental.
 
-### B. Rate Card
+## Record counts
 
-File: `data/rate_card.csv`
-
-Records: 5
-
-Columns:
-
-- zone
-- min_weight_kg
-- base_rate_inr
-- additional_weight_kg
-- additional_rate_inr
-- fuel_surcharge_percent
-- cod_fee_percent
-- gst_percent
-
-Purpose: Stores fictional shipping rates for Zones A to E.
-
-Python will use this data for shipping charge calculations instead of relying on the LLM to perform arithmetic.
-
-### C. Pickup Slots
-
-File: `data/pickup_slots.csv`
-
-Records: 14
-
-Columns:
-
-- slot_id
-- pickup_date
-- time_window
-- capacity
-- booked_count
-- status
-
-Purpose: Provides mock pickup dates, time windows, and availability information.
-
-## 4. Data Quality Checks
-
-The following checks were performed:
-
-- Confirmed that all three CSV files were generated.
-- Verified that pincodes.csv contains 30 records.
-- Verified that rate_card.csv contains 5 records.
-- Verified that pickup_slots.csv contains 14 records.
-- Checked that each CSV file contains its expected columns.
-
-Total generated records: 49.
-
-## 5. Assumptions and Limitations
-
-- Pincode identifiers are fictional and are not verified serviceable pincodes.
-- City and state names provide Indian geographical context but do not represent verified delivery coverage.
-- Shipping rates are sample INR values and are not actual courier company prices.
-- Pickup slot availability is simulated.
-- Transit days are estimates for testing only.
-- The datasets are intended for development and demonstration, not production bookings.
-
-## 6. Privacy and Responsible Data Use
-
-All generated records are synthetic.
-
-No real customer names, phone numbers, customer databases, private business information, or live customer addresses are included.
-
-## 7. Future Improvements
-
-- Expand the mock pincode dataset.
-- Add more realistic zone and serviceability rules.
-- Add parcel dimensions and volumetric weight calculations.
-- Add more pickup slots and booking scenarios.
-- Validate all records before using them in the agent workflow.
+Expected generated record counts: **30 + 5 + 14 + 8 = 57 total records** across the three CSV files and one JSON scenario list. JSON metadata and headers are not counted as records.
