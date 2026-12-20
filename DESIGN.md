@@ -1,210 +1,284 @@
-# SVC-18 Agent Design
+# SVC-18 B2B Courier Pickup Booking & Rate Quote Agent
 
-## 1. System Overview
+## Document Scope
 
-The B2B Courier Pickup Booking & Rate Quote Agent helps franchise staff and B2B shippers collect shipment details, check whether the fictional pickup and delivery locations are mock-serviceable, calculate an estimate in INR, obtain customer acceptance, apply human approval for exceptional shipments, and create a simulated pickup booking.
+This document describes the intended courier booking and rate-quote workflow and the implementation status of each component. It covers the planned SVC-18 behavior without implying that planned tools or integrations already exist.
 
-The target workflow is:
+The repository contains synthetic/mock datasets only. Pincodes, zones, ODA flags, transit estimates, rates, percentages, pickup slots, customer scenarios, and booking records must not be presented as verified real courier data.
 
-`collect details -> check serviceability -> calculate quote -> confirm acceptance -> human approval if required -> check slot -> create demo booking`
+## 1. State Definition – AgentState
 
-### Implementation status
+The courier AgentState is expected to retain shipment information throughout the conversation. LangGraph maintains state between conversation turns by threading invocation through a state/checkpoint keyed by a conversation or thread identifier. The current implementation does this with `messages`, `pending_action`, and `approved`, while the courier-specific fields below remain planned.
 
-| Component | Status |
-|---|---|
-| Generic LangGraph chat graph with `agent`, `approval`, and `tools` nodes | **Implemented** |
-| LangGraph state with message history and generic approval fields | **Implemented** |
-| FastAPI chat and approval endpoints | **Implemented** |
-| Synthetic pincode, rate-card, pickup-slot, and scenario datasets | **Implemented** |
-| Courier-specific nodes (`collect_details`, `check_serviceability`, `calculate_rate`, `confirm_booking`, `book_pickup`) | **Planned** |
-| Courier-specific state fields and conditional routing | **Planned** |
-| Pincode, chargeable-weight, rate, slot, and booking tools | **Planned** |
-| Real courier coverage, pricing, slot inventory, or booking APIs | **Not present; not planned for this prototype** |
-
-The current `app/graph.py` is a reusable prototype. It should not be described as the final courier workflow until the planned courier-specific nodes and tools are implemented.
-
-All pincode identifiers, rates, serviceability results, pickup inventory, and bookings are synthetic. This design does not claim real carrier coverage or prices.
-
-## 2. Agent State
-
-### Implemented state
-
-The current `app/state.py` implements the following fields:
-
-| Field | Status | Purpose |
-|---|---|---|
-| `messages` | **Implemented** | LangChain chat history using `add_messages`, so new messages are appended. |
-| `pending_action` | **Implemented (generic prototype)** | Stores a tool call waiting for the generic human approval mechanism. |
-| `approved` | **Implemented (generic prototype)** | Set by the prototype approval endpoint or CLI to allow a pending tool call. |
-
-These generic fields support the example `send_message` tool. They are not yet the courier approval contract described below.
-
-### Planned courier state
-
-The following fields are defined by the intended SVC-18 workflow, but are **not present in the current `app/state.py`**:
-
-| Field | Purpose | Initial or expected value |
-|---|---|---|
-| `pickup_pincode` | Fictional pickup-location identifier supplied by the customer. | `null` until collected and validated. |
-| `delivery_pincode` | Fictional destination identifier supplied by the customer. | `null` until collected and validated. |
-| `weight_kg` | Actual package weight in kilograms. | `null` until collected; must be positive. |
-| `dimensions` | Package dimensions in a documented unit, such as centimetres. | `null` or an object containing `length`, `width`, and `height`. |
-| `chargeable_weight` | Greater of actual weight and calculated volumetric weight, after the configured mock rounding/slab rule. | `null` until calculated. |
-| `zone` | Destination zone selected from the mock pincode dataset. | `null` until serviceability lookup succeeds. |
-| `quoted_amount` | Final mock quote total in INR. | `null` until the rate calculation succeeds. |
-| `quote_breakdown` | Structured quote components, such as base charge, additional-weight charge, fuel surcharge, COD fee, GST, and total. | `null` or an empty structure until calculated. |
-| `cod_amount` | COD amount to collect in INR; zero or absent means no COD. | `0` or `null`, subject to the final schema. |
-| `booking_id` | Identifier for a successful demo booking only. | `null` until a booking is confirmed. |
-| `pickup_slot` | Selected synthetic slot identifier/date/time window. | `null` until slot selection succeeds. |
-| `requires_approval` | Whether this shipment crosses an operator approval threshold. | `False` until threshold evaluation; becomes `True` for COD above ₹50,000 or weight above 50 kg. |
-| `approval_status` | Courier approval state: `not_required`, `pending`, `approved`, or `rejected`. | `not_required` or `pending` after the threshold is evaluated. |
-| `status` | Current workflow state, for example `collecting_details`, `unserviceable`, `quote_pending_customer`, `awaiting_operator_approval`, `booked`, `rejected`, or `error`. | `collecting_details` at the start. |
-
-The planned state should continue to retain `messages` for conversation history. It may also retain generic prototype fields such as `pending_action` and `approved` for compatibility, but the courier workflow should use `requires_approval` and `approval_status` as the authoritative approval contract.
-
-## 3. LangGraph Nodes
-
-The following nodes are **planned**; they do not currently exist by these names in `app/graph.py`.
-
-| Node | Responsibility |
-|---|---|
-| `collect_details` | Collect pickup pincode, delivery pincode, actual weight, dimensions, COD amount if applicable, and pickup preference. Preserve already supplied values and ask only for missing or invalid values. |
-| `check_serviceability` | Validate pincode format and call the mock pincode serviceability checker for pickup and destination. Stop the flow for missing records or mock ODA/unserviceable results. |
-| `calculate_rate` | Call the chargeable-weight calculator and rate tool, match the destination zone to the synthetic rate card, and produce `chargeable_weight`, `zone`, `quoted_amount`, and `quote_breakdown`. |
-| `confirm_booking` | Present the quote and pickup details, obtain a customer accept/reject decision, and evaluate the mandatory approval thresholds. |
-| `book_pickup` | Check the selected synthetic slot for remaining capacity and create a demo booking result, setting `booking_id` only after success. |
-
-## 4. Tools
-
-These tools are **planned** and are not currently registered in `app/tools/__init__.py`. The existing `lookup_record` and `send_message` example tools must not be presented as courier tools.
-
-| Planned tool | Role | Approximate inputs | Expected result |
+| Field | Type | Purpose | Implementation status |
 |---|---|---|---|
-| Pincode serviceability checker | Validate a pickup/delivery pincode and read mock coverage and zone data from `data/pincodes.csv`. | Pickup pincode and delivery pincode. | Validity, serviceability, mock zone, ODA flag, and transit estimate. |
-| Chargeable weight calculator | Use the configured mock volumetric divisor and dimensions unit to calculate volumetric weight, then take the greater of actual and volumetric weight. | Actual weight and dimensions. | `chargeable_weight` and calculation details. |
-| Rate calculation tool | Read the synthetic rate card and calculate deterministic INR components for the destination zone. | Zone, chargeable weight, and COD amount. | `quoted_amount` and itemized `quote_breakdown`. |
-| Pickup slot availability checker | Read `data/pickup_slots.csv` and return slots that are available and have remaining capacity. | Requested date or all candidate dates. | Available mock slots and capacity. |
-| Booking creation tool | Recheck the chosen mock slot and create a demo booking result. | Shipment details and selected slot. | Success plus `booking_id`, or a controlled failure. |
+| `pickup_pincode` | String or `null` | Fictional pickup-location identifier supplied by the shipper. | **Planned** |
+| `delivery_pincode` | String or `null` | Fictional destination identifier used for zone and mock serviceability lookup. | **Planned** |
+| `actual_weight` | Number or `null` | Measured package weight in kilograms. | **Planned** |
+| `dimensions` | Object or `null` | Package dimensions with `length`, `width`, and `height`, in a configured unit such as centimetres. | **Planned** |
+| `chargeable_weight` | Number or `null` | Maximum of actual weight and volumetric weight after the configured mock calculation and rounding rule. | **Planned** |
+| `cod_amount` | Number | Requested COD collection amount in INR; zero or absent means no COD. | **Planned** |
+| `quoted_rate` | Number or `null` | Final mock quotation amount in INR. | **Planned** |
+| `booking_id` | String or `null` | Identifier created only after a successful demo booking. | **Planned** |
+| `requires_approval` | Boolean | `true` when COD, weight, or a custom/negotiated rate requires operator review. | **Planned** |
 
-Python must perform all weight and price arithmetic; the LLM must not calculate or invent an amount. The tools must use the repository's synthetic CSV data and must not call a real courier API.
+The current source also implements a generic `messages` field using LangGraph's `add_messages` reducer. The existing `pending_action` and `approved` fields provide a prototype tool-approval mechanism, but they are not the courier-specific approval state requested for this design.
 
-## 5. Routing and Conditional Edges
+When a complete implementation is added, missing or invalid fields should remain in state while the graph asks for corrections. The graph should not reset known values when another turn supplies only one piece of missing information.
+
+## 2. Tools Inventory
+
+### 2.1 `check_pincode_serviceability`
+
+**Status:** **Planned.** The repository does not implement this tool and has no serviceability function with this name.
+
+- **Purpose:** Validate pickup and delivery pincode identifiers and determine whether the synthetic locations are mock-serviceable.
+- **Inputs:**
+  - `pickup_pincode`
+  - `delivery_pincode`
+- **Outputs:**
+  - Pincode validity result
+  - Mock serviceability status
+  - Pickup and delivery ODA status
+  - Destination delivery zone
+  - Optional mock transit estimate
+- **Data source:** A database lookup is the planned design. Until that exists, only the repository's synthetic `data/pincodes.csv` may be used. It must not be described as a real courier database or live verification.
+
+The tool should distinguish an invalid format, an unknown pincode, and an ODA or unserviceable result. It should not continue to rate calculation when either pincode fails.
+
+### 2.2 `calc_shipping_rate`
+
+**Status:** **Planned.** No named shipping-rate tool or deterministic rate calculation is implemented in the existing source.
+
+- **Purpose:** Calculate a deterministic mock shipping quotation in Python.
+- **Inputs:**
+  - `delivery_pincode` or destination zone
+  - `actual_weight`
+  - `dimensions`
+  - `cod_amount`
+  - Optional custom/negotiated rate flag and authorized approved rate
+- **Outputs:**
+  - `chargeable_weight`
+  - `quoted_rate`
+  - Itemized pricing breakdown
+- **Calculation responsibilities:**
+  - Compare actual weight with volumetric weight
+  - Select the applicable zone-based rate slab
+  - Apply fuel surcharge
+  - Apply GST
+  - Apply COD fees or charges only if defined in configured mock settings
+  - Return consistent rounded monetary values
+
+**Hard rule:** The LLM must **never** perform pricing calculations. All arithmetic must run in plain Python code in this tool or a dedicated Python helper called by the tool. The LLM may collect values, explain the configured rules, and coordinate the workflow, but it must not create or modify prices.
+
+### 2.3 `book_pickup`
+
+**Status:** **Planned.** The repository has no pickup-booking tool or booking persistence.
+
+- **Purpose:** Create a demo pickup booking after acceptance and any required human approval.
+- **Inputs:**
+  - Pickup pincode
+  - Delivery pincode
+  - Weight and dimensions
+  - COD amount
+  - Quoted rate
+  - Selected pickup slot
+- **Outputs:**
+  - Booking success or failure
+  - Demo `booking_id`
+  - AWB placeholder
+  - Stored booking details
+- **Behavior:** The tool should recheck slot availability if slot inventory is part of the implementation, create a record in the planned demo database or file store, and return a generated placeholder AWB. It must not claim that a real AWB was issued.
+
+No real courier API or booking database integration is implemented.
+
+### 2.4 `send_whatsapp_template`
+
+**Status:** **Planned.** The source contains only a demo `send_message` tool, which prints a demo-only message and does not send WhatsApp, SMS, email, or any real notification.
+
+- **Purpose:** Send template-based courier messages through a future channel integration.
+- **Inputs:**
+  - Recipient identifier
+  - Template name or message type
+  - Template variables such as quotation amount, pickup details, booking ID, AWB placeholder, and tracking or label information
+- **Outputs:**
+  - Delivery or submission status
+  - Provider message identifier if a real integration is later added
+- **Supported message purposes:**
+  - Send quotation messages
+  - Send booking confirmations
+  - Send shipping label or AWB information
+
+No WhatsApp integration or external messaging service is implemented. The existing `send_message` example is a demonstration tool and must not be represented as WhatsApp support.
+
+### Existing Tools in the Repository
+
+The current implementation registers `lookup_record` and `send_message` as example tools. `lookup_record` searches `data/sample.json`; `send_message` returns a demo string. Neither implements a courier workflow or any of the four tools above.
+
+## 3. Graph Flow
+
+```mermaid
+graph TD
+    A[Collect Details] -->|Missing info| A
+    A -->|Details complete| B[Check Serviceability]
+    B --> C[Calculate Rate]
+    C --> D{High COD or Heavy Cargo or Custom Rate?}
+    D -->|Yes| E[Human Approval Node]
+    D -->|No| F[Confirm & Book Pickup]
+    E -->|Approved| F
+    E -->|Rejected| X[Stop / Notify Rejection]
+    F --> G[Send WhatsApp Confirmation]
+    G --> H[END]
+```
+
+### Node and route descriptions
+
+- **Collect Details:** Requests and preserves pickup pincode, delivery pincode, actual weight, dimensions, COD amount, and any custom-rate request. If required information is missing or invalid, the graph loops back to this node and asks only for corrected or missing values.
+- **Check Serviceability:** Calls `check_pincode_serviceability` in the planned implementation. It validates both pincodes, checks serviceability and ODA status, and obtains the mock destination zone. Invalid or unserviceable locations stop or loop back to collection rather than proceeding to pricing.
+- **Calculate Rate:** Calls `calc_shipping_rate`, a Python-only deterministic calculation tool. It computes chargeable weight and applies the destination zone, configured rate slabs, fuel surcharge, GST, and any configured COD fees.
+- **High COD / Heavy Cargo / Custom Rate:** A conditional route evaluates approval. It returns `true` for COD above ₹50,000, actual weight above the configured franchise threshold, or a custom or negotiated contract rate.
+- **Human Approval Node:** Pauses the graph for operator review. The operator may approve or reject the shipment or custom rate.
+- **Confirm & Book Pickup:** Runs only after customer quote confirmation and, when required, operator approval. It calls `book_pickup` in the planned implementation, rechecks slot availability where implemented, and stores the demo booking.
+- **Send WhatsApp Confirmation:** Calls `send_whatsapp_template` only after a successful planned booking. It sends or attempts to send a template containing booking and AWB-placeholder information.
+- **END:** The graph terminates after success or after a controlled stop/rejection/failure.
+
+## 4. Human-in-the-Loop (HITL) Checkpoints
+
+Operator approval is mandatory when any one of these conditions is met:
+
+1. COD amount exceeds ₹50,000.
+2. Actual package weight exceeds the configured franchise threshold, such as 50 kg.
+3. A custom or negotiated contract rate is requested.
+
+For weight, the threshold must come from explicit configuration rather than being invented in code or the LLM prompt. The example 50 kg threshold applies only when it is configured.
+
+### Pause and resume
+
+After the customer accepts the quote and the graph detects an approval condition, it sets `requires_approval = true` and pauses at the Human Approval Node. It must not call `book_pickup`, reserve a slot, or generate a confirmed booking while review is pending.
+
+The proposed graph state should retain the complete request and quote while waiting. An approved request resumes at Confirm & Book Pickup. A rejected request follows the rejection path and does not create or confirm a booking.
+
+### Rejection path
+
+When an operator rejects the request:
+
+- Record the pending request as rejected.
+- Set `requires_approval = true` and retain a rejected approval status if that field is added.
+- Notify the customer or operator that the request could not proceed.
+- Do not create a booking ID or AWB placeholder.
+- End the graph without attempting a pickup reservation.
+
+The current repository has an implemented generic approval mechanism for demo tool calls. It uses `pending_action`, `approved`, and an `/approve` API, but it does not implement COD, weight, or custom-rate approval rules. That mechanism must not be cited as a functioning courier HITL implementation.
+
+## 5. Pricing Rules
+
+### Chargeable weight
+
+The chargeable weight is the maximum of the actual weight and volumetric weight:
+
+```text
+chargeable_weight = max(actual_weight, volumetric_weight)
+```
+
+### Volumetric weight
+
+For dimensions measured in centimetres, the calculation shape is:
+
+```text
+volumetric_weight = (length × width × height) / configured_volumetric_divisor
+```
+
+The dimensional unit and volumetric divisor must be explicit configuration. The repository does not establish a production volumetric divisor; no value should be guessed or presented as a carrier policy.
+
+### Zone-based slabs
+
+After selecting the destination zone, the Python rate tool must match the synthetic zone-rate record and apply the configured minimum weight, base rate, and additional-weight slabs. The existing `data/rate_card.csv` contains invented examples only.
+
+### Fuel surcharge and GST
+
+The Python rate tool applies the fuel surcharge percentage and GST percentage associated with the configured synthetic settings or zone record. It should calculate a complete itemized breakdown rather than asking the LLM to infer percentages or totals.
+
+No actual courier production rates or taxes are included in this design. Any existing CSV values are demonstration values and must remain labelled as mock or synthetic.
+
+### Responsibility split
+
+- **Python:** performs dimensional conversion, chargeable-weight calculation, slab lookup, surcharge, COD fee, GST, and rounding.
+- **LLM:** collects details, invokes tools, explains missing information and results, and coordinates the graph.
+- **LLM prohibited action:** calculating, estimating, or inventing any charge or tax amount.
+
+## 6. Error Handling and Data
+
+### Invalid pincodes
+
+The pincode tool should validate format and lookups. If a pincode is malformed or absent from the synthetic dataset, it should return a clear validation or not-found result. The graph should ask for the correct pincode and loop to collection instead of fabricating a zone or serviceability result.
+
+### ODA checks
+
+The serviceability tool should read the mock `is_oda` value for the relevant pincode. An ODA result must be shown as an actual synthetic-data limitation and may require a review or unsupported-service stop according to the final workflow rules. The graph must not claim real delivery coverage.
 
 ### Missing details
 
-After `collect_details`, route back to the same node whenever a required value is missing or invalid. The node should ask only for the missing or corrected values. Routing can continue to `check_serviceability` only after pickup pincode, delivery pincode, actual weight, dimensions, and COD/no-COD information are complete.
+The Collect Details node must preserve known values and request only the missing or invalid fields. It must not call serviceability or pricing until pickup pincode, delivery pincode, actual weight, dimensions, and COD/no-COD information are complete.
 
-### Pincodes invalid or unserviceable
+### Pricing failures
 
-`check_serviceability` validates both identifiers. Malformed, unknown, or mock-unserviceable pincodes set `status` to `unserviceable` or an appropriate validation status and return a clear explanation. The graph should not call `calculate_rate` or `book_pickup`. It may loop back to `collect_details` if the user provides corrected values; otherwise it ends.
+If the configured volumetric divisor, zone record, rate-card record, or pricing setting is missing or invalid, the Python tool should return a controlled pricing error. The agent must not guess a divisor, percentage, zone, or amount. It should explain the failure and stop or offer a controlled retry.
 
-### Quote accepted or rejected
+### Booking failures
 
-After `calculate_rate`, `confirm_booking` presents the quote and waits for the customer decision:
+The `book_pickup` tool should report slot or persistence failures without creating a booking ID or AWB placeholder. A slot unavailable due to capacity should route back to slot selection or stop with a clear explanation. A booking persistence failure should be logged safely and presented to the user without implying success.
 
-- **Accepted:** evaluate `requires_approval`.
-- **Rejected:** set `approval_status = "not_required"` if no approval is needed and set `status = "rejected"`; end without slot reservation or booking.
+### WhatsApp notification failures
 
-### Human approval required
+`send_whatsapp_template` must handle network, authentication, template, recipient, or provider failures when integrated. Quotation, booking, and label attempts should return failure details. A notification failure must not change or falsely reverse a successful demo booking state; it should be reported separately and retried through the approved channel strategy.
 
-Before booking, `confirm_booking` sets `requires_approval = True` and `approval_status = "pending"` when COD exceeds ₹50,000 or actual weight exceeds 50 kg. The graph pauses and does not call slot or booking tools until an operator decision exists.
+### Synthetic data disclaimer
 
-- **Approved:** set `approval_status = "approved"` and continue to slot/booking checks.
-- **Rejected:** set `approval_status = "rejected"` and `status = "rejected"`; end without creating a booking.
-- **Pending:** keep `status = "awaiting_operator_approval"` and wait.
+The repository's CSV datasets are synthetic/mock data:
 
-If neither threshold is exceeded, set `requires_approval = False`, `approval_status = "not_required"`, and continue directly to `book_pickup`.
+- `data/pincodes.csv` contains fictional pincode-like identifiers and invented zone, ODA, and transit values.
+- `data/rate_card.csv` contains invented zone rates and mock percentages.
+- `data/pickup_slots.csv` contains simulated capacity and availability.
 
-### Booking succeeds or fails
+These records are suitable for development and evaluation only. They are not verified real courier data and must not be used to make or claim real bookings.
 
-`book_pickup` rechecks the selected slot:
+## 7. Implementation Status
 
-- **Available and booking succeeds:** set `status = "booked"` and provide the `booking_id`.
-- **No remaining capacity or selection invalid:** offer another available synthetic slot and return to `confirm_booking` or a dedicated slot-selection loop, without creating a booking.
-- **Booking operation fails:** set `status = "error"`, do not fabricate a `booking_id`, and explain the failure while retaining request details for recovery.
+### Implemented in the existing source
 
-## 6. Human-in-the-Loop Approval
+- Python application and test structure
+- LangGraph prototype graph with `agent`, `approval`, and `tools` nodes
+- LangGraph message state with cross-turn message history and an in-memory checkpoint
+- Generic `pending_action` and `approved` state fields
+- Generic demo approval route for `send_message`
+- FastAPI `/health`, `/chat`, and `/approve` endpoints
+- Example `lookup_record` tool for `data/sample.json`
+- Demo-only `send_message` tool that prints a message rather than sending it
+- Synthetic CSV datasets and scenario JSON
+- LangChain/LangGraph tool binding and demo graph tests
 
-Human operator approval is mandatory when either condition is true:
+### Planned, not implemented
 
-- `cod_amount > 50000`
-- `weight_kg > 50`
+- The courier-specific `AgentState` fields listed in Section 1
+- `check_pincode_serviceability`
+- `calc_shipping_rate`
+- `book_pickup`
+- `send_whatsapp_template`
+- Courier pincode/serviceability database lookup
+- Deterministic CSV or database-backed zone pricing
+- AWB generation or placeholder persistence
+- Real pickup-slot reservations and booking records
+- WhatsApp quotation, confirmation, and label/AWB notifications
+- Mandatory COD, heavy-cargo, and custom-rate human approval rules
+- Courier-specific LangGraph nodes and conditional routing
 
-The comparison is strict: exactly ₹50,000 or exactly 50 kg does not exceed the threshold. The operator gate is independent of customer quote acceptance.
+### Not present
 
-### Approval path
+- No real courier API integration
+- No real WhatsApp provider integration
+- No real database
+- No live pincode verification
+- No live courier pricing or tax calculation
+- No real AWB issuance or pickup booking
 
-1. Customer accepts the quote.
-2. The graph evaluates the thresholds.
-3. If a threshold is exceeded, set `requires_approval = True` and `approval_status = "pending"`.
-4. Set `status = "awaiting_operator_approval"` and pause before `book_pickup`.
-5. The operator approves: set `approval_status = "approved"` and continue.
-6. The operator rejects: set `approval_status = "rejected"`, explain that the booking cannot proceed, and end.
-
-The generic prototype currently has an approval mechanism based on `pending_action` and `approved`; its example risky action is `send_message`. That mechanism is separate from the planned courier threshold gate and should not be described as an implemented COD or weight approval rule.
-
-## 7. LangGraph Diagram
-
-```mermaid
-flowchart TD
-    START([START]) -->|Initialize AgentState| CD[collect_details]
-    CD -->|messages + collected fields| MISSING{Required details valid and complete?}
-    MISSING -->|No / missing or invalid| CD
-    MISSING -->|Yes| CS[check_serviceability]
-
-    CS -->|Pincode serviceability checker| SVC{Pickup and delivery mock-serviceable?}
-    SVC -->|Invalid or unserviceable| INVALID[Explain invalid or unserviceable result]
-    INVALID --> CORRECT{Customer provides corrected details?}
-    CORRECT -->|Yes| CD
-    CORRECT -->|No| END([END])
-
-    SVC -->|Yes| CR[calculate_rate]
-    CR -->|Chargeable weight calculator| CW[Calculate chargeable weight]
-    CW -->|Rate calculation tool| QUOTE[Set zone, quoted_amount, quote_breakdown]
-    QUOTE --> CB[confirm_booking]
-    CB -->|Present quote| ACCEPT{Customer accepts quote?}
-    ACCEPT -->|Reject| REJECT[status = rejected]
-    REJECT --> END
-    ACCEPT -->|Accept| THRESHOLD{COD > ₹50,000 or weight > 50 kg?}
-
-    THRESHOLD -->|No| BP[book_pickup]
-    THRESHOLD -->|Yes| AP[Operator approval checkpoint]
-    AP -->|approval_status = pending| WAIT{Operator decision?}
-    WAIT -->|Pending| WAIT
-    WAIT -->|Approve| APPROVED[approval_status = approved]
-    APPROVED --> BP
-    WAIT -->|Reject| OPREJECT[approval_status = rejected]
-    OPREJECT --> END
-
-    BP -->|Pickup slot availability checker| SLOT{Selected slot available?}
-    SLOT -->|No| ALT[Offer another mock slot]
-    ALT --> CB
-    SLOT -->|Yes| BCT[Booking creation tool]
-    BCT --> RESULT{Booking result?}
-    RESULT -->|Success| BOOKED[Set booking_id and status = booked]
-    BOOKED --> END
-    RESULT -->|Failure| ERROR[status = error; no booking_id]
-    ERROR --> END
-```
-
-## 8. Technology Stack
-
-### Implemented
-
-- **Python:** application, state, tools, synthetic data generation, tests, and API logic.
-- **LangGraph:** graph execution, message state, conditional routing, and memory checkpoints in the prototype.
-- **LangChain / LangChain Core:** chat messages, tool definitions, tool binding, and the generic tool node.
-- **FastAPI:** HTTP `/health`, `/chat`, and `/approve` endpoints.
-- **Pydantic:** API request and response validation.
-- **CSV-based synthetic datasets:** fictional pincodes, zone rates, and pickup-slot availability.
-- **pytest:** unit and graph tests for the generic prototype.
-
-### Planned
-
-- Courier-specific LangGraph nodes and conditional edges.
-- Courier-specific typed state fields.
-- Pincode lookup, chargeable-weight calculation, deterministic rate calculation, slot availability, and booking tools.
-- Explicit persisted human approval for COD and weight thresholds.
-- Additional unit and integration tests for serviceability, weight boundaries, quote boundaries, approval, slots, and failures.
-
-No real carrier API, live courier database, or production booking integration is implemented or assumed.
+No planned component should be described as implemented until corresponding source code and tests demonstrate that it exists.
