@@ -1,13 +1,23 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
+import sqlite3
 
+from langchain_core.tools import StructuredTool
 import pytest
 
 from app.tools import TOOLS
+import app.tools.booking as booking_module
+from app.tools.booking import book_pickup, create_pickup_booking, init_db
 from app.tools.courier_tools import (
     check_pincode_serviceability as legacy_check_pincode_serviceability,
     search_rate_card,
 )
 from app.tools.example_tool import lookup_record, send_message
+from app.tools.messaging import (
+    send_bulk_whatsapp_templates,
+    send_template_message,
+    send_whatsapp_template,
+)
 from app.tools.pricing import calc_shipping_rate, calculate_shipping_rate
 from app.tools.serviceability import (
     check_pincode_serviceability,
@@ -349,3 +359,339 @@ def test_calc_shipping_rate_supports_optional_oda_column(tmp_path):
     assert result["subtotal_before_gst_inr"] == 269.0
     assert result["gst_inr"] == 48.42
     assert result["total_inr"] == 317.42
+
+
+# ---------------------------------------------------------------------------
+# Day 7: Tool registration & StructuredTool checks
+# ---------------------------------------------------------------------------
+
+
+def test_day7_tools_registered_without_duplicates():
+    names = [t.name for t in TOOLS]
+    assert len(names) == len(set(names))
+    assert "book_pickup" in names
+    assert "send_whatsapp_template" in names
+    assert isinstance(book_pickup, StructuredTool)
+    assert isinstance(send_whatsapp_template, StructuredTool)
+
+
+# ---------------------------------------------------------------------------
+# Day 7: SQLite pickup booking tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def temp_db(tmp_path):
+    db_file = tmp_path / "test_courier.db"
+    init_db(db_file)
+    return db_file
+
+
+def _booking_kwargs(**overrides):
+    data = {
+        "sender_name": "Nithin Rao",
+        "sender_phone": "9876543210",
+        "pickup_address": "12 Industrial Estate, Madhapur, Hyderabad",
+        "pickup_pincode": "500081",
+        "slot_time": "10:00-13:00",
+        "chargeable_weight": 2.5,
+        "cod_amount": 1500.0,
+    }
+    data.update(overrides)
+    return data
+
+
+def _slot_state(db_path, slot_time):
+    with sqlite3.connect(str(db_path)) as conn:
+        return conn.execute(
+            "SELECT capacity, booked_count, is_active FROM pickup_slots WHERE slot_time = ?",
+            (slot_time,),
+        ).fetchone()
+
+
+def test_init_db_is_non_destructive_and_seeds_once(temp_db):
+    first = create_pickup_booking(**_booking_kwargs(), db_path=temp_db)
+    assert first["status"] == "CONFIRMED"
+
+    init_db(temp_db)
+    with sqlite3.connect(str(temp_db)) as conn:
+        slot_count = conn.execute("SELECT COUNT(*) FROM pickup_slots").fetchone()[0]
+        booking_count = conn.execute("SELECT COUNT(*) FROM bookings").fetchone()[0]
+    assert slot_count == 2
+    assert booking_count == 1
+    assert _slot_state(temp_db, "10:00-13:00")[1] == 1
+
+
+def test_book_pickup_creates_record_awb_and_increments_slot(temp_db):
+    result = create_pickup_booking(**_booking_kwargs(), db_path=temp_db)
+
+    assert result["status"] == "CONFIRMED"
+    assert isinstance(result["booking_id"], int)
+    assert result["awb"].startswith("AWB-IND-")
+    assert len(result["awb"]) > len("AWB-IND-")
+    assert result["slot"] == "10:00-13:00"
+
+    with sqlite3.connect(str(temp_db)) as conn:
+        row = conn.execute(
+            "SELECT sender_name, sender_phone, pickup_pincode, slot_time, chargeable_weight, "
+            "cod_amount, awb, status FROM bookings WHERE id = ?",
+            (result["booking_id"],),
+        ).fetchone()
+    assert row == (
+        "Nithin Rao",
+        "+919876543210",
+        "500081",
+        "10:00-13:00",
+        2.5,
+        1500.0,
+        result["awb"],
+        "CONFIRMED",
+    )
+    assert _slot_state(temp_db, "10:00-13:00") == (10, 1, 1)
+
+
+def test_book_pickup_works_via_langchain_invoke(temp_db, monkeypatch):
+    monkeypatch.setattr(booking_module, "DB_PATH", temp_db)
+    result = book_pickup.invoke(_booking_kwargs(sender_phone="+91 98765-43210"))
+    assert result["status"] == "CONFIRMED"
+    assert result["awb"].startswith("AWB-IND-")
+    assert result["slot"] == "10:00-13:00"
+
+
+def test_book_pickup_rejects_fully_booked_inactive_and_unknown_slots(temp_db):
+    with sqlite3.connect(str(temp_db)) as conn:
+        with conn:
+            conn.execute(
+                "UPDATE pickup_slots SET booked_count = capacity WHERE slot_time = ?",
+                ("10:00-13:00",),
+            )
+            conn.execute(
+                "UPDATE pickup_slots SET is_active = 0 WHERE slot_time = ?",
+                ("14:00-18:00",),
+            )
+
+    full = create_pickup_booking(**_booking_kwargs(slot_time="10:00-13:00"), db_path=temp_db)
+    inactive = create_pickup_booking(**_booking_kwargs(slot_time="14:00-18:00"), db_path=temp_db)
+    unknown = create_pickup_booking(**_booking_kwargs(slot_time="19:00-21:00"), db_path=temp_db)
+
+    assert full == {
+        "status": "UNAVAILABLE",
+        "message": "The requested pickup slot is fully booked.",
+    }
+    assert inactive["status"] == "UNAVAILABLE"
+    assert unknown["status"] == "UNAVAILABLE"
+
+
+def test_book_pickup_rejects_invalid_inputs(temp_db):
+    invalid_overrides = [
+        {"pickup_pincode": "50008"},
+        {"pickup_pincode": "50008A"},
+        {"sender_phone": "12345"},
+        {"sender_phone": "1234567890"},
+        {"chargeable_weight": -2.0},
+        {"chargeable_weight": 0.0},
+        {"cod_amount": -100.0},
+        {"sender_name": "  "},
+        {"pickup_address": ""},
+    ]
+    for override in invalid_overrides:
+        res = create_pickup_booking(**_booking_kwargs(**override), db_path=temp_db)
+        assert res["status"] == "INVALID_INPUT", override
+
+    with sqlite3.connect(str(temp_db)) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM bookings").fetchone()[0]
+    assert count == 0
+    assert _slot_state(temp_db, "10:00-13:00")[1] == 0
+
+
+def test_book_pickup_prevents_duplicate_awb_and_rolls_back_capacity(temp_db):
+    fixed_awb = lambda: "AWB-IND-DUPLICATE1"
+    first = create_pickup_booking(**_booking_kwargs(), db_path=temp_db, awb_generator=fixed_awb)
+    second = create_pickup_booking(**_booking_kwargs(), db_path=temp_db, awb_generator=fixed_awb)
+
+    assert first["status"] == "CONFIRMED"
+    assert second["status"] == "ERROR"
+    assert _slot_state(temp_db, "10:00-13:00")[1] == 1
+    with sqlite3.connect(str(temp_db)) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM bookings").fetchone()[0]
+    assert count == 1
+
+
+def test_book_pickup_concurrent_requests_never_exceed_capacity(tmp_path):
+    db_file = tmp_path / "concurrent.db"
+    init_db(db_file, seed_default_slots=False)
+    with sqlite3.connect(str(db_file)) as conn:
+        with conn:
+            conn.execute(
+                "INSERT INTO pickup_slots (slot_time, capacity, booked_count, is_active) "
+                "VALUES (?, ?, ?, ?)",
+                ("10:00-13:00", 2, 0, 1),
+            )
+
+    def worker(idx: int):
+        return create_pickup_booking(
+            **_booking_kwargs(sender_name=f"Merchant {idx}"),
+            db_path=db_file,
+        )
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        results = list(pool.map(worker, range(10)))
+
+    confirmed = [r for r in results if r["status"] == "CONFIRMED"]
+    unavailable = [r for r in results if r["status"] == "UNAVAILABLE"]
+
+    assert len(confirmed) == 2
+    assert len(unavailable) == 8
+    assert len({r["awb"] for r in confirmed}) == 2
+    assert _slot_state(db_file, "10:00-13:00") == (2, 2, 1)
+    with sqlite3.connect(str(db_file)) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM bookings").fetchone()[0]
+    assert count == 2
+
+
+# ---------------------------------------------------------------------------
+# Day 7: WhatsApp template messaging tests
+# ---------------------------------------------------------------------------
+
+
+def test_whatsapp_booking_confirmation_mock_invoke():
+    result = send_whatsapp_template.invoke({
+        "recipient_phone": "9876543210",
+        "template_name": "booking_confirmation",
+        "parameters": {
+            "customer_name": "Asha",
+            "booking_id": 12,
+            "awb": "AWB-IND-10492",
+            "slot": "10:00-13:00",
+        },
+    })
+
+    assert result["status"] == "SUCCESS"
+    assert result["message_id"].startswith("MSG-")
+    assert result["recipient"] == "+919876543210"
+    assert result["template_name"] == "booking_confirmation"
+    assert result["provider"] == "mock"
+    assert "Asha" in result["message"]
+    assert "AWB-IND-10492" in result["message"]
+    assert "10:00-13:00" in result["message"]
+
+
+def test_whatsapp_rate_quote_and_tracking_update_templates():
+    quote = send_whatsapp_template.invoke({
+        "recipient_phone": "+91 9876543210",
+        "template_name": "rate_quote",
+        "parameters": {
+            "customer_name": "Ravi",
+            "total_rate": "129.80",
+            "chargeable_weight": "2.0",
+        },
+    })
+    tracking = send_whatsapp_template.invoke({
+        "recipient_phone": "919876543210",
+        "template_name": "tracking_update",
+        "parameters": {
+            "customer_name": "Ravi",
+            "awb": "AWB-IND-10492",
+            "shipment_status": "Picked Up",
+        },
+    })
+
+    assert quote["status"] == "SUCCESS"
+    assert quote["provider"] == "mock"
+    assert "INR 129.80" in quote["message"]
+    assert "2.0 kg" in quote["message"]
+
+    assert tracking["status"] == "SUCCESS"
+    assert tracking["provider"] == "mock"
+    assert "Picked Up" in tracking["message"]
+
+
+def test_whatsapp_rejects_invalid_phone_template_and_missing_params():
+    bad_phone = send_template_message(
+        "12345",
+        "booking_confirmation",
+        {"customer_name": "Asha", "booking_id": 1, "awb": "AWB-IND-1", "slot": "10:00-13:00"},
+    )
+    bad_template = send_template_message(
+        "9876543210",
+        "free_text_blast",
+        {"body": "Hello spam"},
+    )
+    missing_params = send_template_message(
+        "9876543210",
+        "booking_confirmation",
+        {"customer_name": "Asha"},
+    )
+
+    assert bad_phone["status"] == "INVALID_INPUT"
+    assert bad_template["status"] == "INVALID_INPUT"
+    assert missing_params["status"] == "INVALID_INPUT"
+    assert "booking_id" in missing_params["message"]
+
+
+def test_whatsapp_ignores_extra_arbitrary_body_parameters():
+    result = send_template_message(
+        "9876543210",
+        "tracking_update",
+        {
+            "customer_name": "Meera",
+            "awb": "AWB-IND-55555",
+            "shipment_status": "In Transit",
+            "message": "CLICK THIS SCAM LINK",
+            "body": "OVERRIDE TEMPLATE",
+        },
+    )
+    assert result["status"] == "SUCCESS"
+    assert "CLICK THIS SCAM LINK" not in result["message"]
+    assert "OVERRIDE TEMPLATE" not in result["message"]
+    assert result["message"] == (
+        "Hello Meera, your shipment AWB-IND-55555 has a new status: In Transit."
+    )
+
+
+def test_whatsapp_mock_works_without_credentials_and_handles_provider_failure(monkeypatch):
+    monkeypatch.delenv("WHATSAPP_TOKEN", raising=False)
+    monkeypatch.delenv("PHONE_NUMBER_ID", raising=False)
+
+    ok = send_template_message(
+        "9876543210",
+        "rate_quote",
+        {"customer_name": "Kiran", "total_rate": "200.00", "chargeable_weight": "3.0"},
+    )
+    assert ok["status"] == "SUCCESS"
+    assert ok["provider"] == "mock"
+    assert ok["message_id"].startswith("MSG-")
+
+    monkeypatch.setenv("WHATSAPP_TOKEN", "super-secret-token")
+
+    def failing_sender(recipient, template_name, message):
+        raise RuntimeError("Upstream error for super-secret-token")
+
+    failed = send_template_message(
+        "9876543210",
+        "rate_quote",
+        {"customer_name": "Kiran", "total_rate": "200.00", "chargeable_weight": "3.0"},
+        sender=failing_sender,
+    )
+    assert failed["status"] == "ERROR"
+    assert "super-secret-token" not in failed["message"]
+    assert "[REDACTED]" in failed["message"]
+
+
+def test_whatsapp_bulk_requires_explicit_operator_approval():
+    denied = send_bulk_whatsapp_templates(
+        ["9876543210", "9123456789"],
+        "rate_quote",
+        {"customer_name": "Partner", "total_rate": "150.00", "chargeable_weight": "1.5"},
+    )
+    assert denied["status"] == "APPROVAL_REQUIRED"
+
+    approved = send_bulk_whatsapp_templates(
+        ["9876543210", "9123456789"],
+        "rate_quote",
+        {"customer_name": "Partner", "total_rate": "150.00", "chargeable_weight": "1.5"},
+        operator_approved=True,
+    )
+    assert approved["status"] == "COMPLETED"
+    assert approved["total"] == 2
+    assert all(item["status"] == "SUCCESS" for item in approved["results"])
