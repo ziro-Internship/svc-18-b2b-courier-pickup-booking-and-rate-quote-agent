@@ -23,6 +23,7 @@ from app.llm_agent import (
     execute_tool_call_safely,
     get_tool_map,
 )
+from app.policies.index import POLICY_DISCLAIMER
 from app.prompts.schemas import ShipmentDetails, compute_missing_fields
 from app.prompts.system import SYSTEM_PROMPT
 from app.state import AgentState
@@ -99,6 +100,30 @@ _BOOKING_REQUEST_PATTERNS = (
         re.IGNORECASE,
     ),
 )
+_POLICY_QUESTION_PATTERNS = (
+    re.compile(
+        r"\bclaims?\s+(?:policy|process|procedure|rules?)\b|"
+        r"\b(?:policy|process|procedure)\s+(?:for|about|on)\s+"
+        r"(?:a\s+)?(?:lost|missing|damaged)\b|"
+        r"\b(?:lost|missing|damaged)\s+(?:shipment|parcel)\s+claims?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:what|which)\s+(?:items?|goods?)\s+(?:are\s+)?"
+        r"(?:prohibited|restricted)\b|"
+        r"\b(?:prohibited|restricted)\s+(?:items?|goods?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bhow\s+(?:should|do|can)\s+(?:i|we|you)\s+"
+        r"(?:package|pack|wrap)\b|"
+        r"\bhow\s+to\s+(?:package|pack|wrap)\b|"
+        r"\b(?:packaging|package)\s+"
+        r"(?:rules?|requirements?|guidance|policy)\b|"
+        r"\b(?:rules?|requirements?)\s+for\s+packaging\b",
+        re.IGNORECASE,
+    ),
+)
 
 
 def _scrub_secrets(text: str) -> str:
@@ -135,6 +160,27 @@ def _human_texts(messages: Sequence[Any]) -> list[str]:
         for message in messages
         if isinstance(message, HumanMessage) and isinstance(message.content, str)
     ]
+
+
+def _latest_policy_tool_message(messages: Sequence[Any]) -> ToolMessage | None:
+    latest_human_index = max(
+        (
+            index
+            for index, message in enumerate(messages)
+            if isinstance(message, HumanMessage)
+        ),
+        default=-1,
+    )
+    if latest_human_index < 0:
+        return None
+    return next(
+        (
+            message
+            for message in reversed(messages[latest_human_index + 1:])
+            if isinstance(message, ToolMessage) and message.name == "search_policy"
+        ),
+        None,
+    )
 
 
 def _extract_labeled_text(text: str, pattern: str) -> str | None:
@@ -270,6 +316,10 @@ def _booking_intent_from_text(text: str) -> bool | None:
     return max(events, key=lambda event: event[0])[2]
 
 
+def _is_policy_question(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _POLICY_QUESTION_PATTERNS)
+
+
 def _collect_shipment_details(state: AgentState) -> tuple[dict[str, Any], list[str], bool, bool]:
     details = dict(state.get("shipment_details") or {})
     texts = _human_texts(state.get("messages") or [])
@@ -287,6 +337,10 @@ def _collect_shipment_details(state: AgentState) -> tuple[dict[str, Any], list[s
         intent = _booking_intent_from_text(text)
         if intent is not None:
             booking_requested = intent
+    latest_text = texts[-1] if texts else ""
+    if _is_policy_question(latest_text):
+        return details, [], booking_requested, False
+
     shipment_requested = bool(details) or any(
         re.search(
             r"\b(?:courier|shipment|parcel|pickup|delivery|shipping|quote|rate|COD)\b",
@@ -643,6 +697,45 @@ def make_agent_node(
 
     def agent_node(state: AgentState) -> dict[str, Any]:
         messages = state.get("messages") or []
+        policy_message = _latest_policy_tool_message(messages)
+        policy_citations: list[str] = []
+        if policy_message is not None:
+            try:
+                policy_result = json.loads(policy_message.content)
+            except (TypeError, json.JSONDecodeError):
+                policy_result = {}
+            raw_results = (
+                policy_result.get("results")
+                if isinstance(policy_result, dict)
+                else None
+            )
+            policy_citations = [
+                result["citation"]
+                for result in raw_results or []
+                if isinstance(result, dict)
+                and isinstance(result.get("citation"), str)
+                and result["citation"].strip()
+            ]
+            if (
+                not isinstance(policy_result, dict)
+                or policy_result.get("status") != "FOUND"
+                or not policy_citations
+            ):
+                fallback = (
+                    policy_result.get("message")
+                    if isinstance(policy_result, dict)
+                    else None
+                )
+                if not isinstance(fallback, str) or not fallback.strip():
+                    fallback = (
+                        "No relevant sample-policy evidence could be verified. "
+                        "Please confirm with the official courier company."
+                    )
+                return {
+                    "messages": [AIMessage(content=fallback)],
+                    "workflow_status": "completed",
+                }
+
         shipment_details, missing_fields, booking_requested, shipment_active = (
             _collect_shipment_details(state)
         )
@@ -703,9 +796,24 @@ def make_agent_node(
             updates.update(messages=[reply], workflow_status="error")
             return updates
 
+        tool_calls = getattr(reply, "tool_calls", None) or []
+        if isinstance(reply, AIMessage) and not tool_calls and policy_citations:
+            if isinstance(reply.content, str):
+                content = reply.content.rstrip()
+                missing_citations = [
+                    citation for citation in policy_citations if citation not in content
+                ]
+                if missing_citations:
+                    content += (
+                        "\n\nSources (sample data; not official):\n"
+                        + "\n".join(f"- {citation}" for citation in missing_citations)
+                    )
+                if POLICY_DISCLAIMER not in content:
+                    content += f"\n\n{POLICY_DISCLAIMER}"
+                reply = reply.model_copy(update={"content": content})
+
         updates["messages"] = [reply]
 
-        tool_calls = getattr(reply, "tool_calls", None) or []
         if isinstance(reply, AIMessage) and tool_calls:
             updates["workflow_status"] = "calling_tools"
         else:
