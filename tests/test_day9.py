@@ -5,6 +5,7 @@ import sqlite3
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 
+from app.nodes import _booking_intent_from_text, _extract_details_from_text
 import app.tools.booking as booking_module
 from app.graph import build_graph
 from app.prompts.system import SYSTEM_PROMPT
@@ -28,7 +29,8 @@ class ScriptedLLM:
         self.invocations.append(messages)
         if not self.responses:
             return AIMessage(content="Operation complete.")
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        return response(messages) if callable(response) else response
 
 
 def _call(name, args, call_id):
@@ -37,6 +39,30 @@ def _call(name, args, call_id):
 
 def _config(thread_id):
     return {"configurable": {"thread_id": thread_id}}
+
+
+def _complete_pickup_details(cod_amount):
+    return (
+        "Pickup pincode: 900008\n"
+        "Delivery pincode: 900008\n"
+        "Weight: 2 kg\n"
+        "Dimensions: 20 x 15 x 10 cm\n"
+        f"COD amount: INR {cod_amount}\n"
+        "Sender name: Asha\n"
+        "Sender phone: 9876543210\n"
+        "Pickup address: 12 Industrial Estate\n"
+        "Pickup slot: 10:00-13:00"
+    )
+
+
+def _quote_details(cod_amount):
+    return (
+        "Pickup pincode: 900008\n"
+        "Delivery pincode: 900008\n"
+        "Weight: 2 kg\n"
+        "Dimensions: 20 x 15 x 10 cm\n"
+        f"COD amount: INR {cod_amount}"
+    )
 
 
 def test_plain_conversation_ends_without_tools_and_uses_system_prompt():
@@ -108,6 +134,8 @@ def test_multiple_tool_calls_preserve_serviceability_before_pricing():
         "length_cm": 20.0,
         "width_cm": 15.0,
         "height_cm": 10.0,
+        "cod_required": False,
+        "cod_amount": 0.0,
     }
 
     result = graph.invoke(
@@ -128,6 +156,53 @@ def test_multiple_tool_calls_preserve_serviceability_before_pricing():
     assert result["serviceability_results"]["900008"]["serviceable"] is True
     assert result["pricing_result"]["total_inr"] == 150.57
     assert result["workflow_status"] == "quoted"
+
+
+def test_quote_only_request_still_calculates_shipping_price(tmp_path, monkeypatch):
+    db_path = tmp_path / "quote-only.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    serviceability_calls = [
+        _call("check_pincode_serviceability", {"pincode": "900008"}, "quote-pickup-check"),
+        _call("check_pincode_serviceability", {"pincode": "900008"}, "quote-delivery-check"),
+    ]
+    rate_call = _call(
+        "calc_shipping_rate",
+        {
+            "weight_kg": 2.0,
+            "length_cm": 20.0,
+            "width_cm": 15.0,
+            "height_cm": 10.0,
+            "zone": "B",
+            "is_oda": False,
+            "cod_amount": 1200.0,
+        },
+        "quote-only-rate",
+    )
+    llm = ScriptedLLM(
+        AIMessage(content="", tool_calls=serviceability_calls),
+        AIMessage(content="", tool_calls=[rate_call]),
+        AIMessage(content="Your rate quote is ready."),
+    )
+    graph = build_graph(llm=llm)
+
+    result = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content="I only want a rate quote.\n" + _quote_details(1200)
+                )
+            ]
+        },
+        _config("day9-quote-only"),
+    )
+
+    assert result["booking_requested"] is False
+    assert result["pricing_result"]["total_inr"] > 0
+    assert not any(
+        isinstance(message, ToolMessage) and message.name == "book_pickup"
+        for message in result["messages"]
+    )
 
 
 def test_send_message_waits_for_trusted_operator_approval():
@@ -154,13 +229,161 @@ def test_send_message_waits_for_trusted_operator_approval():
     approved = graph.invoke(None, config)
 
     assert approved.get("pending_action") is None
+    assert approved["operator_approval_status"] == "not_required"
     sent = next(message for message in approved["messages"] if isinstance(message, ToolMessage))
     assert "(demo) message to Asha: Ready" in sent.content
     assert len(llm.invocations) == 2
 
 
-def test_guarded_booking_resumes_only_after_operator_approval(tmp_path, monkeypatch):
-    db_path = tmp_path / "day9-bookings.db"
+def test_missing_details_are_requested_and_not_invented():
+    llm = ScriptedLLM(
+        AIMessage(content="This response must not be used while details are missing.")
+    )
+    graph = build_graph(llm=llm)
+    config = _config("day9-missing-details")
+
+    result = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content=(
+                        "Please quote and book this parcel.\n"
+                        "Pickup pincode: 900008\n"
+                        "Delivery pincode: 900008\n"
+                        "Weight: 2 kg"
+                    )
+                )
+            ]
+        },
+        config,
+    )
+
+    assert result["workflow_status"] == "collecting_details"
+    assert result["shipment_details"] == {
+        "pickup_pincode": "900008",
+        "delivery_pincode": "900008",
+        "actual_weight_kg": 2.0,
+    }
+    assert {"length_cm", "width_cm", "height_cm", "cod_required", "sender_name"} <= set(
+        result["missing_fields"]
+    )
+    assert "dimensions" in result["messages"][-1].content
+    assert "COD" in result["messages"][-1].content
+    assert len(llm.invocations) == 0
+
+    completed = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content=(
+                        "Dimensions: 20 x 15 x 10 cm\n"
+                        "COD required: no\n"
+                        "Sender name: Asha\n"
+                        "Sender phone: 9876543210\n"
+                        "Pickup address: 12 Industrial Estate\n"
+                        "Pickup slot: 10:00-13:00"
+                    )
+                )
+            ]
+        },
+        config,
+    )
+    assert completed["missing_fields"] == []
+    assert completed["shipment_details"]["length_cm"] == 20.0
+    assert completed["shipment_details"]["cod_required"] is False
+    assert completed["shipment_details"]["cod_amount"] == 0.0
+    assert len(llm.invocations) == 1
+
+
+def test_booking_intent_updates_from_latest_explicit_user_message(tmp_path, monkeypatch):
+    db_path = tmp_path / "booking-intent-updates.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    llm = ScriptedLLM(AIMessage(content="I will keep this as a quote only."))
+    graph = build_graph(llm=llm)
+    config = _config("day9-booking-intent-updates")
+
+    requested = graph.invoke(
+        {"messages": [HumanMessage(content="Please book this pickup.")]},
+        config,
+    )
+    assert requested["booking_requested"] is True
+
+    follow_up = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content=(
+                        "Pickup pincode: 900008\n"
+                        "Delivery pincode: 900008\n"
+                        "Weight: 2 kg\n"
+                        "Dimensions: 20 x 15 x 10 cm\n"
+                        "COD required: no"
+                    )
+                )
+            ]
+        },
+        config,
+    )
+    assert follow_up["booking_requested"] is True
+    assert {"sender_name", "sender_phone", "pickup_address", "pickup_slot"} <= set(
+        follow_up["missing_fields"]
+    )
+
+    refused = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(content="Please quote this parcel, but do not book it.")
+            ]
+        },
+        config,
+    )
+    assert refused["booking_requested"] is False
+    assert refused["missing_fields"] == []
+
+
+def test_booking_intent_recognizes_explicit_refusals_and_requests():
+    assert _booking_intent_from_text("Don't book it.") is False
+    assert _booking_intent_from_text("No booking.") is False
+    assert _booking_intent_from_text("Quote only.") is False
+    assert _booking_intent_from_text("Please book this pickup.") is True
+
+
+def test_later_booking_request_overrides_quote_only(tmp_path, monkeypatch):
+    db_path = tmp_path / "quote-then-book.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    llm = ScriptedLLM(
+        AIMessage(content="I will prepare a rate quote."),
+        AIMessage(content="Please provide booking contact details."),
+    )
+    graph = build_graph(llm=llm)
+    config = _config("day9-quote-then-book")
+
+    quote_only = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content="I only want a rate quote.\n" + _quote_details(1200)
+                )
+            ]
+        },
+        config,
+    )
+    assert quote_only["booking_requested"] is False
+
+    booking = graph.invoke(
+        {"messages": [HumanMessage(content="Please book this pickup.")]},
+        config,
+    )
+    assert booking["booking_requested"] is True
+    assert {"sender_name", "sender_phone", "pickup_address", "pickup_slot"} <= set(
+        booking["missing_fields"]
+    )
+
+
+def test_refused_booking_is_blocked_by_graph_prerequisite_check(tmp_path, monkeypatch):
+    db_path = tmp_path / "refused-booking.db"
     init_db(db_path)
     monkeypatch.setattr(booking_module, "DB_PATH", db_path)
     booking_call = _call(
@@ -169,30 +392,515 @@ def test_guarded_booking_resumes_only_after_operator_approval(tmp_path, monkeypa
             "sender_name": "Asha",
             "sender_phone": "9876543210",
             "pickup_address": "12 Industrial Estate",
-            "pickup_pincode": "500081",
+            "pickup_pincode": "900008",
             "slot_time": "10:00-13:00",
             "chargeable_weight": 2.0,
-            "cod_amount": 60000.0,
+            "cod_amount": 1200.0,
         },
-        "booking-1",
+        "refused-booking-call",
     )
     llm = ScriptedLLM(
         AIMessage(content="", tool_calls=[booking_call]),
-        AIMessage(content="This booking requires operator approval."),
-        AIMessage(content="Booking confirmed."),
+        AIMessage(content="I will not book the pickup."),
+    )
+    graph = build_graph(llm=llm)
+
+    result = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content="Please quote this parcel, but do not book it.\n"
+                    + _complete_pickup_details(1200)
+                )
+            ]
+        },
+        _config("day9-refused-booking"),
+    )
+
+    assert result["booking_requested"] is False
+    assert result["booking_result"]["status"] == "BLOCKED"
+    assert result["booking_result"]["error"] == "booking_not_requested"
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 0
+
+
+def test_sender_fields_are_extracted_from_separate_lines():
+    extracted = _extract_details_from_text(
+        "Sender name: Test Sender\n"
+        "Sender phone: 9000000000\n"
+        "Pickup address: 1 Test Road\n"
+        "Pickup slot: 10:00-13:00"
+    )
+
+    assert extracted == {
+        "sender_name": "Test Sender",
+        "sender_phone": "9000000000",
+        "pickup_address": "1 Test Road",
+        "pickup_slot": "10:00-13:00",
+    }
+
+
+def test_sender_fields_are_extracted_from_one_sentence():
+    extracted = _extract_details_from_text(
+        "Sender name: Test Sender. Sender phone: 9000000000. "
+        "Pickup address: 1 Test Road. Requested pickup slot: 10:00-13:00."
+    )
+
+    assert extracted == {
+        "sender_name": "Test Sender",
+        "sender_phone": "9000000000",
+        "pickup_address": "1 Test Road",
+        "pickup_slot": "10:00-13:00",
+    }
+
+
+def test_sender_fields_stop_at_labels_separated_by_commas():
+    extracted = _extract_details_from_text(
+        "Sender name: Test Sender, Sender phone: 9000000000, "
+        "Pickup address: 1 Test Road, Pune, Pickup slot: 10:00-13:00"
+    )
+
+    assert extracted == {
+        "sender_name": "Test Sender",
+        "sender_phone": "9000000000",
+        "pickup_address": "1 Test Road, Pune",
+        "pickup_slot": "10:00-13:00",
+    }
+
+
+def test_missing_sender_fields_can_be_supplied_in_a_later_turn():
+    llm = ScriptedLLM(AIMessage(content="Details received."))
+    graph = build_graph(llm=llm)
+    config = _config("day9-sender-fields-later-turn")
+
+    first = (
+        "Please book this parcel.\n"
+        "Pickup pincode: 900008\n"
+        "Delivery pincode: 900008\n"
+        "Weight: 2 kg\n"
+        "Dimensions: 20 x 15 x 10 cm\n"
+        "COD amount: INR 1200\n"
+        "Sender name: Test Sender"
+    )
+    initial = graph.invoke(
+        {"messages": [HumanMessage(content=first)]},
+        config,
+    )
+    assert initial["missing_fields"] == [
+        "sender_phone",
+        "pickup_address",
+        "pickup_slot",
+    ]
+    assert len(llm.invocations) == 0
+
+    completed = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content=(
+                        "Sender phone: 9000000000. Pickup address: 1 Test Road. "
+                        "Requested pickup slot: 10:00-13:00."
+                    )
+                )
+            ]
+        },
+        config,
+    )
+
+    assert completed["missing_fields"] == []
+    assert completed["shipment_details"]["sender_name"] == "Test Sender"
+    assert completed["shipment_details"]["sender_phone"] == "9000000000"
+    assert completed["shipment_details"]["pickup_address"] == "1 Test Road"
+    assert completed["shipment_details"]["pickup_slot"] == "10:00-13:00"
+    assert len(llm.invocations) == 1
+
+
+def test_invalid_sender_phone_is_rejected_and_pickup_slot_is_kept():
+    llm = ScriptedLLM(AIMessage(content="This should not run while the phone is invalid."))
+    graph = build_graph(llm=llm)
+    result = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content=(
+                        "Please book this parcel.\n"
+                        "Pickup pincode: 900008\n"
+                        "Delivery pincode: 900008\n"
+                        "Weight: 2 kg\n"
+                        "Dimensions: 20 x 15 x 10 cm\n"
+                        "COD amount: INR 1200\n"
+                        "Sender name: Test Sender\n"
+                        "Sender phone: 12345\n"
+                        "Pickup address: 1 Test Road\n"
+                        "Pickup slot: 10:00-13:00"
+                    )
+                )
+            ]
+        },
+        _config("day9-invalid-sender-phone"),
+    )
+
+    assert "sender_phone" not in result["shipment_details"]
+    assert result["shipment_details"]["pickup_slot"] == "10:00-13:00"
+    assert result["missing_fields"] == ["sender_phone"]
+    assert len(llm.invocations) == 0
+
+
+def test_available_pickup_slot_is_accepted_from_booking_data(tmp_path, monkeypatch):
+    db_path = tmp_path / "available-slot.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    llm = ScriptedLLM(AIMessage(content="Details received."))
+    graph = build_graph(llm=llm)
+
+    result = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content="Please book this parcel.\n" + _complete_pickup_details(1200)
+                )
+            ]
+        },
+        _config("day9-valid-pickup-slot"),
+    )
+
+    assert result["missing_fields"] == []
+    assert result["shipment_details"]["pickup_slot"] == "10:00-13:00"
+    assert len(llm.invocations) == 1
+
+
+def test_unknown_pickup_slot_is_rejected_with_available_options(tmp_path, monkeypatch):
+    db_path = tmp_path / "unknown-slot.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    llm = ScriptedLLM(AIMessage(content="This should not run with an invalid slot."))
+    graph = build_graph(llm=llm)
+    request = _complete_pickup_details(1200).replace(
+        "Pickup slot: 10:00-13:00",
+        "Pickup slot: 19:00-21:00",
+    )
+
+    result = graph.invoke(
+        {"messages": [HumanMessage(content="Please book this parcel.\n" + request)]},
+        _config("day9-invalid-pickup-slot"),
+    )
+
+    assert "pickup_slot" not in result["shipment_details"]
+    assert result["missing_fields"] == ["pickup_slot"]
+    assert "10:00-13:00" in result["messages"][-1].content
+    assert "14:00-18:00" in result["messages"][-1].content
+    assert len(llm.invocations) == 0
+
+
+def test_full_pickup_slot_is_rejected_with_remaining_options(tmp_path, monkeypatch):
+    db_path = tmp_path / "full-slot.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute(
+            "UPDATE pickup_slots SET booked_count = capacity WHERE slot_time = ?",
+            ("10:00-13:00",),
+        )
+    llm = ScriptedLLM(AIMessage(content="This should not run with a full slot."))
+    graph = build_graph(llm=llm)
+
+    result = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content="Please book this parcel.\n" + _complete_pickup_details(1200)
+                )
+            ]
+        },
+        _config("day9-full-pickup-slot"),
+    )
+
+    assert "pickup_slot" not in result["shipment_details"]
+    assert result["missing_fields"] == ["pickup_slot"]
+    assert "14:00-18:00" in result["messages"][-1].content
+    assert "10:00-13:00" not in result["messages"][-1].content
+    assert len(llm.invocations) == 0
+
+
+def test_unavailable_pickup_slot_can_be_corrected_in_a_later_turn(
+    tmp_path,
+    monkeypatch,
+):
+    db_path = tmp_path / "corrected-slot.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    llm = ScriptedLLM(
+        AIMessage(content="Details received."),
+        AIMessage(content="Updated slot received."),
+    )
+    graph = build_graph(llm=llm)
+    config = _config("day9-corrected-pickup-slot")
+
+    graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content="Please book this parcel.\n" + _complete_pickup_details(1200)
+                )
+            ]
+        },
+        config,
+    )
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute(
+            "UPDATE pickup_slots SET booked_count = capacity WHERE slot_time = ?",
+            ("10:00-13:00",),
+        )
+
+    corrected = graph.invoke(
+        {"messages": [HumanMessage(content="Pickup slot: 14:00-18:00")]},
+        config,
+    )
+
+    assert corrected["missing_fields"] == []
+    assert corrected["shipment_details"]["pickup_slot"] == "14:00-18:00"
+    assert corrected["shipment_details"]["sender_name"] == "Asha"
+    assert len(llm.invocations) == 2
+
+
+def test_graph_blocks_rate_when_serviceability_has_not_been_checked():
+    rate_call = _call(
+        "calc_shipping_rate",
+        {
+            "weight_kg": 2.0,
+            "length_cm": 20.0,
+            "width_cm": 15.0,
+            "height_cm": 10.0,
+            "zone": "B",
+            "is_oda": False,
+            "cod_amount": 1200.0,
+        },
+        "rate-without-check",
+    )
+    llm = ScriptedLLM(
+        AIMessage(content="", tool_calls=[rate_call]),
+        AIMessage(content="I must check serviceability first."),
+    )
+
+    result = build_graph(llm=llm).invoke(
+        {
+            "messages": [
+                HumanMessage(content="Quote this parcel.\n" + _complete_pickup_details(1200))
+            ]
+        },
+        _config("day9-serviceability-required"),
+    )
+
+    tool_message = next(
+        message for message in result["messages"] if isinstance(message, ToolMessage)
+    )
+    assert json.loads(tool_message.content)["error"] == "serviceability_required"
+    assert result["pricing_result"] is None
+
+
+def test_invalid_pincode_correction_is_not_replaced_by_stale_value():
+    llm = ScriptedLLM(AIMessage(content="Details received."))
+    graph = build_graph(llm=llm)
+    config = _config("day9-invalid-correction")
+
+    graph.invoke(
+        {
+            "messages": [
+                HumanMessage(content="Quote this parcel.\n" + _complete_pickup_details(1200))
+            ]
+        },
+        config,
+    )
+    corrected = graph.invoke(
+        {"messages": [HumanMessage(content="Pickup pincode: 12345")]},
+        config,
+    )
+
+    assert "pickup_pincode" not in corrected["shipment_details"]
+    assert "pickup_pincode" in corrected["missing_fields"]
+    assert "pickup pincode" in corrected["messages"][-1].content
+    assert len(llm.invocations) == 1
+
+
+def test_complete_pickup_request_runs_all_tools_through_graph(tmp_path, monkeypatch):
+    db_path = tmp_path / "day9-bookings.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    serviceability_calls = [
+        _call("check_pincode_serviceability", {"pincode": "900008"}, "pickup-check"),
+        _call("check_pincode_serviceability", {"pincode": "900008"}, "delivery-check"),
+    ]
+    rate_call = _call(
+        "calc_shipping_rate",
+        {
+            "weight_kg": 2.0,
+            "length_cm": 20.0,
+            "width_cm": 15.0,
+            "height_cm": 10.0,
+            "zone": "B",
+            "is_oda": False,
+            "cod_amount": 1200.0,
+        },
+        "rate-check",
+    )
+    booking_call = _call(
+        "book_pickup",
+        {
+            "sender_name": "Asha",
+            "sender_phone": "9876543210",
+            "pickup_address": "12 Industrial Estate",
+            "pickup_pincode": "900008",
+            "slot_time": "10:00-13:00",
+            "chargeable_weight": 2.0,
+            "cod_amount": 1200.0,
+        },
+        "booking-1",
+    )
+
+    def make_confirmation_call(messages):
+        booking_tool_message = next(
+            message
+            for message in reversed(messages)
+            if isinstance(message, ToolMessage) and message.name == "book_pickup"
+        )
+        booking = json.loads(booking_tool_message.content)
+        return AIMessage(
+            content="",
+            tool_calls=[
+                _call(
+                    "send_whatsapp_template",
+                    {
+                        "recipient_phone": "9876543210",
+                        "template_name": "booking_confirmation",
+                        "parameters": {
+                            "customer_name": "Asha",
+                            "booking_id": booking["booking_id"],
+                            "awb": booking["awb"],
+                            "slot": booking["slot"],
+                        },
+                    },
+                    "whatsapp-1",
+                )
+            ],
+        )
+
+    llm = ScriptedLLM(
+        AIMessage(content="", tool_calls=serviceability_calls),
+        AIMessage(content="", tool_calls=[rate_call]),
+        AIMessage(content="", tool_calls=[booking_call]),
+        make_confirmation_call,
+        AIMessage(content="Pickup confirmed and the template notification was queued."),
     )
     graph = build_graph(llm=llm)
     config = _config("day9-booking-approval")
 
+    result = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content="Please quote and book a courier pickup.\n"
+                    + _complete_pickup_details(1200)
+                )
+            ]
+        },
+        config,
+    )
+
+    assert result["missing_fields"] == []
+    assert result["shipment_details"]["pickup_pincode"] == "900008"
+    assert result["shipment_details"]["delivery_pincode"] == "900008"
+    assert result["shipment_details"]["actual_weight_kg"] == 2.0
+    assert (
+        result["shipment_details"]["length_cm"],
+        result["shipment_details"]["width_cm"],
+        result["shipment_details"]["height_cm"],
+    ) == (20.0, 15.0, 10.0)
+    assert result["shipment_details"]["cod_required"] is True
+    assert result["shipment_details"]["cod_amount"] == 1200.0
+    assert result["serviceability_results"]["900008"]["serviceable"] is True
+    assert result["pricing_result"]["total_inr"] > 0
+    assert result["booking_result"]["status"] == "CONFIRMED"
+    assert result["whatsapp_result"]["status"] == "SUCCESS"
+    assert result["whatsapp_result"]["provider"] == "mock"
+    called_tools = [
+        message.name
+        for messages in llm.invocations
+        for message in messages
+        if isinstance(message, ToolMessage)
+    ]
+    assert {
+        "check_pincode_serviceability",
+        "calc_shipping_rate",
+        "book_pickup",
+        "send_whatsapp_template",
+    } <= set(called_tools)
+    assert result["messages"][-1].content.startswith("Pickup confirmed")
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 1
+
+
+def test_high_cod_booking_waits_for_trusted_approval_and_resumes(tmp_path, monkeypatch):
+    db_path = tmp_path / "day9-high-cod.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    rate_call = _call(
+        "calc_shipping_rate",
+        {
+            "weight_kg": 2.0,
+            "length_cm": 20.0,
+            "width_cm": 15.0,
+            "height_cm": 10.0,
+            "zone": "B",
+            "is_oda": False,
+            "cod_amount": 60000.0,
+        },
+        "rate-high-cod",
+    )
+    booking_call = _call(
+        "book_pickup",
+        {
+            "sender_name": "Asha",
+            "sender_phone": "9876543210",
+            "pickup_address": "12 Industrial Estate",
+            "pickup_pincode": "900008",
+            "slot_time": "10:00-13:00",
+            "chargeable_weight": 2.0,
+            "cod_amount": 60000.0,
+        },
+        "booking-high-cod",
+    )
+    llm = ScriptedLLM(
+        AIMessage(
+            content="",
+            tool_calls=[
+                _call("check_pincode_serviceability", {"pincode": "900008"}, "pickup-high"),
+                _call("check_pincode_serviceability", {"pincode": "900008"}, "delivery-high"),
+            ],
+        ),
+        AIMessage(content="", tool_calls=[rate_call]),
+        AIMessage(content="", tool_calls=[booking_call]),
+        AIMessage(content="Operator approval is required before booking."),
+        AIMessage(content="The approved pickup is confirmed."),
+    )
+    graph = build_graph(llm=llm)
+    config = _config("day9-high-cod-approval")
+
     waiting = graph.invoke(
-        {"messages": [HumanMessage(content="Book this pickup")]},
+        {
+            "messages": [
+                HumanMessage(
+                    content="Please quote and book a courier pickup.\n"
+                    + _complete_pickup_details(60000)
+                )
+            ]
+        },
         config,
     )
 
     assert waiting["booking_result"]["status"] == "APPROVAL_REQUIRED"
-    assert waiting["pending_action"]["name"] == booking_call["name"]
-    assert waiting["pending_action"]["args"] == booking_call["args"]
-    assert waiting["pending_action"]["id"] == booking_call["id"]
+    assert waiting["workflow_status"] == "awaiting_approval"
+    assert waiting["pending_action"]["name"] == "book_pickup"
+    original_call_id = waiting["pending_action"]["id"]
     with sqlite3.connect(str(db_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 0
 
@@ -203,11 +911,16 @@ def test_guarded_booking_resumes_only_after_operator_approval(tmp_path, monkeypa
     assert approved.get("pending_action") is None
     assert approved["operator_approval_status"] == "not_required"
     assert approved["workflow_status"] == "booked"
+    resumed_call, resumed_result = llm.invocations[-1][-2:]
+    assert isinstance(resumed_call, AIMessage)
+    assert resumed_call.tool_calls[0]["id"] != original_call_id
+    assert isinstance(resumed_result, ToolMessage)
+    assert resumed_result.tool_call_id == resumed_call.tool_calls[0]["id"]
     with sqlite3.connect(str(db_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 1
 
 
-def test_tool_and_llm_errors_are_handled_without_leaking_tool_exception():
+def test_tool_and_llm_errors_are_handled_without_leaking_tool_exception(caplog):
     @tool
     def explode(value: str) -> str:
         """Raise an exception to exercise safe tool-error handling."""
@@ -242,14 +955,21 @@ def test_tool_and_llm_errors_are_handled_without_leaking_tool_exception():
 
         def invoke(self, messages):
             self.message_count = len(messages)
-            raise RuntimeError("model unavailable")
+            raise RuntimeError("API key not valid. Please pass a valid API key.")
 
     failing_llm = FailingLLM()
-    failed = build_graph(llm=failing_llm).invoke(
-        {"messages": [HumanMessage(content="Hello")]},
-        _config("day9-llm-error"),
-    )
+    with caplog.at_level("ERROR", logger="app.nodes"):
+        failed = build_graph(llm=failing_llm).invoke(
+            {"messages": [HumanMessage(content="Hello")]},
+            _config("day9-llm-error"),
+        )
     assert failed["workflow_status"] == "error"
     assert "unexpected error" in failed["messages"][-1].content
     assert failing_llm.tools
     assert failing_llm.message_count == 2
+    error_logs = [record for record in caplog.records if record.name == "app.nodes"]
+    assert len(error_logs) == 1
+    assert "Bound chat model invocation failed" in error_logs[0].getMessage()
+    assert error_logs[0].exc_info is not None
+    assert "API key not valid" in caplog.text
+    assert "Hello" not in error_logs[0].getMessage()

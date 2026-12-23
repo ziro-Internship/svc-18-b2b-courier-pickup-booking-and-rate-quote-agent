@@ -6,11 +6,16 @@ Day 6-7 tools without duplicating tool definitions or bypassing approvals.
 from collections.abc import Callable, Sequence
 import copy
 import json
+import logging
+import math
 import os
+import re
+import uuid
 from typing import Any, Literal
 
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
+from pydantic import ValidationError
 
 from app.llm_agent import (
     ToolExecutionContext,
@@ -22,6 +27,9 @@ from app.prompts.schemas import ShipmentDetails, compute_missing_fields
 from app.prompts.system import SYSTEM_PROMPT
 from app.state import AgentState
 from app.tools import NEEDS_APPROVAL, TOOLS
+from app.tools.booking import get_available_pickup_slots
+
+logger = logging.getLogger(__name__)
 
 _SECRET_ENV_VARS: tuple[str, ...] = (
     "WHATSAPP_TOKEN",
@@ -29,6 +37,67 @@ _SECRET_ENV_VARS: tuple[str, ...] = (
     "GOOGLE_API_KEY",
     "OPENAI_API_KEY",
     "GROQ_API_KEY",
+)
+
+_NUMBER = r"([+-]?\d+(?:\.\d+)?)"
+_PICKUP_PIN_PATTERN = re.compile(
+    r"\b(?:pickup|pick[- ]?up|origin)\s+(?:postal\s+)?(?:pincode|pin(?:\s*code)?)"
+    r"\s*(?:is\s+|[:=#-]\s*)?([^\s,;]+)",
+    re.IGNORECASE,
+)
+_DELIVERY_PIN_PATTERN = re.compile(
+    r"\b(?:delivery|drop[- ]?off|destination)\s+(?:postal\s+)?"
+    r"(?:pincode|pin(?:\s*code)?)\s*(?:is\s+|[:=#-]\s*)?([^\s,;]+)",
+    re.IGNORECASE,
+)
+_DIMENSIONS_PATTERN = re.compile(
+    rf"\b(?:package\s+)?dimensions?\s*(?:are\s+|is\s+|[:=]\s*)?"
+    rf"{_NUMBER}\s*[x×]\s*{_NUMBER}\s*[x×]\s*{_NUMBER}\s*"
+    r"(?:cm|cms|centimeters?)\b",
+    re.IGNORECASE,
+)
+_TEXT_FIELD_LABEL_PATTERN = re.compile(
+    r"\b(?:sender\s+name|sender\s+phone(?:\s+number)?|pickup\s+address|"
+    r"requested\s+pickup\s+slot|pickup\s+slot)\s*[:=]",
+    re.IGNORECASE,
+)
+_BOOKING_REFUSAL_PATTERNS = (
+    re.compile(
+        r"\b(?:do not|don't|dont|never)\s+(?:want\s+to\s+)?"
+        r"(?:book|reserve|schedule|arrange)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bno\s+(?:need\s+to\s+)?(?:booking|book|reservation|reserve|schedule|arrange)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:rate\s+)?quote\s+only\b|"
+        r"\bonly\s+(?:want|need)\s+(?:(?:a|the)\s+)?(?:rate\s+)?quote\b",
+        re.IGNORECASE,
+    ),
+)
+_BOOKING_REQUEST_PATTERNS = (
+    re.compile(
+        r"\b(?:please\s+)?(?:book|reserve|schedule|arrange)\s+"
+        r"(?:(?:this|the|a|my|our)\s+)?(?:pickup|courier|shipment|parcel|it)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:i|we)\s+(?:want|need|would like)\s+to\s+"
+        r"(?:book|reserve|schedule|arrange)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:can|could)\s+you\s+(?:please\s+)?"
+        r"(?:book|reserve|schedule|arrange)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:i|we)\s+(?:want|need|would like)\s+"
+        r"(?:a|the)\s+(?:booking|reservation)\b",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -51,14 +120,474 @@ def _sanitize_tool_outcome(outcome: dict[str, Any]) -> dict[str, Any]:
     return sanitized
 
 
-def _compute_safe_missing_fields(shipment_details: dict[str, Any]) -> list[str]:
-    if not shipment_details:
-        return compute_missing_fields(ShipmentDetails(), for_booking=False)
-    try:
-        parsed = ShipmentDetails.model_validate(shipment_details)
-    except Exception:
-        return []
-    return compute_missing_fields(parsed, for_booking=False)
+def _compute_safe_missing_fields(
+    shipment_details: dict[str, Any],
+    *,
+    for_booking: bool = False,
+) -> list[str]:
+    parsed = ShipmentDetails.model_validate(shipment_details)
+    return compute_missing_fields(parsed, for_booking=for_booking)
+
+
+def _human_texts(messages: Sequence[Any]) -> list[str]:
+    return [
+        message.content
+        for message in messages
+        if isinstance(message, HumanMessage) and isinstance(message.content, str)
+    ]
+
+
+def _extract_labeled_text(text: str, pattern: str) -> str | None:
+    match = re.search(rf"\b(?:{pattern})\s*[:=]\s*", text, re.IGNORECASE)
+    if not match:
+        return None
+    next_label = _TEXT_FIELD_LABEL_PATTERN.search(text, match.end())
+    value_end = next_label.start() if next_label else len(text)
+    value = text[match.end():value_end].strip()
+    value = re.split(
+        r",?\s*(?=(?:pickup|delivery)\s+(?:pincode|pin)|"
+        r"weight\s*[:=]|dimensions?\s*[:=]|COD\s*(?:amount)?\s*[:=])",
+        value,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0].strip().rstrip(",;.").strip()
+    return value or None
+
+
+def _extract_details_from_text(text: str) -> dict[str, Any]:
+    """Extract only explicitly labeled shipment facts from a user message."""
+    extracted: dict[str, Any] = {}
+
+    for field, pattern in (
+        ("pickup_pincode", _PICKUP_PIN_PATTERN),
+        ("delivery_pincode", _DELIVERY_PIN_PATTERN),
+    ):
+        match = pattern.search(text)
+        if match:
+            extracted[field] = match.group(1).strip().rstrip(".,")
+
+    if "pickup_pincode" not in extracted or "delivery_pincode" not in extracted:
+        route = re.search(r"\bfrom\s+(\d{6})\s+to\s+(\d{6})\b", text, re.IGNORECASE)
+        if route:
+            extracted.setdefault("pickup_pincode", route.group(1))
+            extracted.setdefault("delivery_pincode", route.group(2))
+
+    weight = re.search(
+        rf"\b(?:actual\s+)?weight\s*(?:is\s+|[:=]\s*)?{_NUMBER}\s*"
+        r"(?:kg|kgs|kilograms?)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if weight:
+        extracted["actual_weight_kg"] = float(weight.group(1))
+
+    dimensions = _DIMENSIONS_PATTERN.search(text)
+    if dimensions:
+        extracted.update(
+            length_cm=float(dimensions.group(1)),
+            width_cm=float(dimensions.group(2)),
+            height_cm=float(dimensions.group(3)),
+        )
+    else:
+        for field in ("length_cm", "width_cm", "height_cm"):
+            label = field.removesuffix("_cm")
+            match = re.search(
+                rf"\b{label}\s*(?:is\s+|[:=]\s*)?{_NUMBER}\s*"
+                r"(?:cm|cms|centimeters?)\b",
+                text,
+                re.IGNORECASE,
+            )
+            if match:
+                extracted[field] = float(match.group(1))
+
+    no_cod = re.search(
+        r"\b(?:no|without)\s+(?:cash[- ]on[- ]delivery|COD)\b|"
+        r"\b(?:cash[- ]on[- ]delivery|COD)\s+(?:is\s+)?"
+        r"(?:not\s+required|not\s+needed|no|none)\b|"
+        r"\b(?:COD|cash[- ]on[- ]delivery)\s+required\s*[:=]\s*(?:no|false)\b|"
+        r"\bCOD\s*[:=]\s*(?:no|false|none)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if no_cod:
+        extracted.update(cod_required=False, cod_amount=0.0)
+    else:
+        cod_amount = re.search(
+            r"\b(?:COD\s+amount|cash[- ]on[- ]delivery\s+amount)\s*"
+            r"(?:is\s+|[:=]\s*)?(?:INR\s*|Rs\.?\s*|₹\s*)?"
+            r"([+-]?[\d,]+(?:\.\d+)?)\b|"
+            r"\bCOD\b[^\d\n]{0,30}([+-]?[\d,]+(?:\.\d+)?)\b",
+            text,
+            re.IGNORECASE,
+        )
+        if cod_amount:
+            raw_amount = next(value for value in cod_amount.groups() if value is not None)
+            amount = float(raw_amount.replace(",", ""))
+            extracted["cod_amount"] = amount
+            if amount >= 0:
+                explicitly_required = re.search(
+                    r"\b(?:COD|cash[- ]on[- ]delivery)\b.{0,24}\b(?:required|yes)\b",
+                    text,
+                    re.IGNORECASE,
+                )
+                extracted["cod_required"] = amount > 0 or bool(explicitly_required)
+        elif re.search(
+            r"\b(?:COD|cash[- ]on[- ]delivery)\b.{0,24}\b(?:required|yes)\b",
+            text,
+            re.IGNORECASE,
+        ):
+            extracted["cod_required"] = True
+
+    text_fields = (
+        ("sender_name", r"sender\s+name"),
+        ("sender_phone", r"sender\s+phone(?:\s+number)?"),
+        ("pickup_address", r"pickup\s+address"),
+        ("pickup_slot", r"(?:requested\s+)?pickup\s+slot"),
+    )
+    for field, pattern in text_fields:
+        value = _extract_labeled_text(text, pattern)
+        if value:
+            extracted[field] = value
+
+    return extracted
+
+
+def _booking_intent_from_text(text: str) -> bool | None:
+    """Return the latest explicit booking intent in a user message, if any."""
+    events: list[tuple[int, int, bool]] = [
+        (match.start(), match.end(), False)
+        for pattern in _BOOKING_REFUSAL_PATTERNS
+        for match in pattern.finditer(text)
+    ]
+    refusals = [(start, end) for start, end, _ in events]
+    for pattern in _BOOKING_REQUEST_PATTERNS:
+        for match in pattern.finditer(text):
+            if any(match.start() < end and start < match.end() for start, end in refusals):
+                continue
+            events.append((match.start(), match.end(), True))
+    if not events:
+        return None
+    return max(events, key=lambda event: event[0])[2]
+
+
+def _collect_shipment_details(state: AgentState) -> tuple[dict[str, Any], list[str], bool, bool]:
+    details = dict(state.get("shipment_details") or {})
+    texts = _human_texts(state.get("messages") or [])
+    booking_result = state.get("booking_result")
+    confirmed_booking = (
+        isinstance(booking_result, dict) and booking_result.get("status") == "CONFIRMED"
+    )
+    confirmed_slot = booking_result.get("slot") if confirmed_booking else None
+    if isinstance(confirmed_slot, str) and confirmed_slot:
+        details["pickup_slot"] = confirmed_slot
+    available_slots: set[str] | None = None
+
+    booking_requested = state.get("booking_requested") is True
+    for text in texts:
+        intent = _booking_intent_from_text(text)
+        if intent is not None:
+            booking_requested = intent
+    shipment_requested = bool(details) or any(
+        re.search(
+            r"\b(?:courier|shipment|parcel|pickup|delivery|shipping|quote|rate|COD)\b",
+            text,
+            re.IGNORECASE,
+        )
+        for text in texts
+    )
+    if not shipment_requested:
+        return details, [], booking_requested, False
+
+    for text in texts:
+        for field, value in _extract_details_from_text(text).items():
+            if field == "pickup_slot":
+                if confirmed_booking:
+                    continue
+                if available_slots is None:
+                    available_slots = set(get_available_pickup_slots())
+                if value not in available_slots:
+                    details.pop(field, None)
+                    continue
+            if field == "sender_phone" and not _is_valid_indian_phone(value):
+                details.pop(field, None)
+                continue
+            try:
+                validated = ShipmentDetails.model_validate({field: value})
+            except ValidationError:
+                details.pop(field, None)
+                if field == "cod_amount":
+                    details.pop("cod_required", None)
+            else:
+                details[field] = getattr(validated, field)
+
+    if "pickup_slot" in details and not confirmed_booking:
+        if available_slots is None:
+            available_slots = set(get_available_pickup_slots())
+        if details["pickup_slot"] not in available_slots:
+            details.pop("pickup_slot")
+
+    if "sender_phone" in details and not _is_valid_indian_phone(details["sender_phone"]):
+        details.pop("sender_phone")
+
+    parsed = ShipmentDetails.model_validate(details)
+    collected = parsed.model_dump(exclude_none=True)
+    if parsed.cod_required is False and parsed.cod_amount is None:
+        collected["cod_amount"] = 0.0
+    missing = _compute_safe_missing_fields(collected, for_booking=booking_requested)
+    return collected, missing, booking_requested, True
+
+
+def _missing_details_question(
+    missing_fields: Sequence[str],
+    available_pickup_slots: Sequence[str] = (),
+) -> str:
+    missing = set(missing_fields)
+    questions: list[str] = []
+    labels = (
+        ("pickup_pincode", "pickup pincode (6 digits)"),
+        ("delivery_pincode", "delivery pincode (6 digits)"),
+        ("actual_weight_kg", "actual parcel weight in kg"),
+    )
+    questions.extend(label for field, label in labels if field in missing)
+
+    dimension_fields = {"length_cm", "width_cm", "height_cm"}
+    if missing & dimension_fields:
+        questions.append("package dimensions (length × width × height in cm)")
+
+    if "cod_required" in missing:
+        questions.append("whether COD is required and, if so, the COD amount in INR")
+    elif "cod_amount" in missing:
+        questions.append("the COD amount in INR")
+
+    booking_labels = (
+        ("sender_name", "sender name"),
+        ("sender_phone", "sender phone number"),
+        ("pickup_address", "pickup address"),
+    )
+    questions.extend(label for field, label in booking_labels if field in missing)
+    if "pickup_slot" in missing:
+        if available_pickup_slots:
+            options = ", ".join(available_pickup_slots)
+            questions.append(
+                f"requested pickup slot (choose an available slot: {options})"
+            )
+        else:
+            questions.append(
+                "requested pickup slot (no slots are currently available; please try again later)"
+            )
+    if not questions:
+        return "Please provide the missing shipment details."
+    return "Please provide " + ", ".join(questions) + "."
+
+
+def _numeric_matches(actual: Any, expected: Any) -> bool:
+    if (
+        isinstance(actual, bool)
+        or not isinstance(actual, (int, float))
+        or isinstance(expected, bool)
+        or not isinstance(expected, (int, float))
+    ):
+        return False
+    return math.isclose(float(actual), float(expected), rel_tol=0.0, abs_tol=1e-9)
+
+
+def _phone_digits(phone: Any) -> str:
+    if not isinstance(phone, str):
+        return ""
+    digits = re.sub(r"\D", "", phone)
+    return digits[2:] if len(digits) == 12 and digits.startswith("91") else digits
+
+
+def _is_valid_indian_phone(phone: Any) -> bool:
+    if not isinstance(phone, str):
+        return False
+    cleaned = re.sub(r"[\s\-()]", "", phone.strip())
+    return re.fullmatch(r"(?:\+91|91)?[6-9]\d{9}", cleaned) is not None
+
+
+def _blocked_tool_call(error: str, message: str) -> dict[str, Any]:
+    return {"status": "BLOCKED", "error": error, "message": message}
+
+
+def _check_graph_tool_prerequisites(
+    call_name: str,
+    args: dict[str, Any],
+    *,
+    shipment_details: dict[str, Any],
+    booking_requested: bool,
+    serviceability_results: dict[str, dict[str, Any]],
+    pricing_result: dict[str, Any] | None,
+    booking_result: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    shipment = ShipmentDetails.model_validate(shipment_details)
+    if call_name == "check_pincode_serviceability":
+        pin = str(args.get("pincode", "")).strip()
+        if pin not in {shipment.pickup_pincode, shipment.delivery_pincode}:
+            return _blocked_tool_call(
+                "pincode_not_in_shipment",
+                "Only a pickup or delivery pincode explicitly provided by the user can be checked.",
+            )
+
+    if call_name == "calc_shipping_rate":
+        required = compute_missing_fields(shipment)
+        if required:
+            return _blocked_tool_call(
+                "missing_shipment_details",
+                "Collect all required shipment details before calculating a rate.",
+            )
+        for field, argument in (
+            ("actual_weight_kg", "weight_kg"),
+            ("length_cm", "length_cm"),
+            ("width_cm", "width_cm"),
+            ("height_cm", "height_cm"),
+            ("cod_amount", "cod_amount"),
+        ):
+            expected = getattr(shipment, field)
+            actual = args.get(argument, 0.0 if argument == "cod_amount" else None)
+            if not _numeric_matches(actual, expected):
+                return _blocked_tool_call(
+                    "shipment_details_mismatch",
+                    f"{argument} must match the value provided by the user.",
+                )
+        for pin in (shipment.pickup_pincode, shipment.delivery_pincode):
+            result = serviceability_results.get(pin or "")
+            if result is None:
+                return _blocked_tool_call(
+                    "serviceability_required",
+                    f"Check serviceability for pincode {pin} before calculating a rate.",
+                )
+            if result.get("serviceable") is not True:
+                return _blocked_tool_call(
+                    "unserviceable_pincode",
+                    f"Pincode {pin} is not serviceable; a rate cannot be calculated.",
+                )
+
+    if call_name == "book_pickup":
+        if not booking_requested:
+            return _blocked_tool_call(
+                "booking_not_requested",
+                "A pickup booking requires an explicit request from the user.",
+            )
+        required = compute_missing_fields(shipment, for_booking=True)
+        if required:
+            return _blocked_tool_call(
+                "missing_booking_details",
+                "Collect all required pickup booking details before booking.",
+            )
+        if not isinstance(pricing_result, dict):
+            return _blocked_tool_call(
+                "pricing_required",
+                "Calculate the shipment rate before booking so chargeable weight is verified.",
+            )
+        for pin in (shipment.pickup_pincode, shipment.delivery_pincode):
+            result = serviceability_results.get(pin or "")
+            if result is None:
+                return _blocked_tool_call(
+                    "serviceability_required",
+                    f"Check serviceability for pincode {pin} before booking.",
+                )
+            if result.get("serviceable") is not True:
+                return _blocked_tool_call(
+                    "unserviceable_pincode",
+                    f"Pincode {pin} is not serviceable; a pickup cannot be booked.",
+                )
+        comparisons = (
+            ("sender_name", shipment.sender_name),
+            ("sender_phone", shipment.sender_phone),
+            ("pickup_address", shipment.pickup_address),
+            ("pickup_pincode", shipment.pickup_pincode),
+            ("cod_amount", shipment.cod_amount),
+        )
+        for argument, expected in comparisons:
+            actual = args.get(argument)
+            if argument == "sender_phone":
+                matches = _phone_digits(actual) == _phone_digits(expected)
+            elif argument == "cod_amount":
+                matches = _numeric_matches(actual, expected)
+            else:
+                matches = isinstance(actual, str) and actual.strip() == expected
+            if not matches:
+                return _blocked_tool_call(
+                    "booking_details_mismatch",
+                    f"{argument} must match the value provided by the user.",
+                )
+        if not _numeric_matches(
+            args.get("chargeable_weight"),
+            pricing_result.get("chargeable_weight_kg"),
+        ):
+            return _blocked_tool_call(
+                "booking_weight_mismatch",
+                "chargeable_weight must match the verified pricing result.",
+            )
+        if args.get("slot_time") != shipment.pickup_slot:
+            return _blocked_tool_call(
+                "booking_details_mismatch",
+                "slot_time must match the pickup slot provided by the user.",
+            )
+
+    if call_name == "send_whatsapp_template":
+        template = args.get("template_name")
+        parameters = args.get("parameters")
+        if not isinstance(parameters, dict):
+            return _blocked_tool_call("invalid_template_parameters", "Template parameters are required.")
+        if template == "booking_confirmation":
+            if not isinstance(booking_result, dict) or booking_result.get("status") != "CONFIRMED":
+                return _blocked_tool_call(
+                    "booking_confirmation_required",
+                    "A booking confirmation template can be sent only after a confirmed booking.",
+                )
+            expected_values = {
+                "customer_name": shipment.sender_name,
+                "booking_id": booking_result.get("booking_id"),
+                "awb": booking_result.get("awb"),
+                "slot": booking_result.get("slot"),
+            }
+        elif template == "rate_quote":
+            if not isinstance(pricing_result, dict):
+                return _blocked_tool_call(
+                    "pricing_required",
+                    "A rate quote template can be sent only after a verified quote.",
+                )
+            expected_values = {
+                "customer_name": shipment.sender_name,
+                "total_rate": pricing_result.get("total_inr"),
+                "chargeable_weight": pricing_result.get("chargeable_weight_kg"),
+            }
+        elif template == "tracking_update":
+            return _blocked_tool_call(
+                "tracking_state_unavailable",
+                "A tracking notification requires a verified tracking status, which is not available in this workflow.",
+            )
+        else:
+            return _blocked_tool_call(
+                "unsupported_notification",
+                "Only verified booking confirmations and rate quotes can be sent by this graph.",
+            )
+
+        if not shipment.sender_name or not shipment.sender_phone:
+            return _blocked_tool_call(
+                "sender_contact_required",
+                "The sender's name and phone number must be provided before sending a notification.",
+            )
+        if _phone_digits(args.get("recipient_phone")) != _phone_digits(shipment.sender_phone):
+            return _blocked_tool_call(
+                "recipient_mismatch",
+                "The notification recipient must be the sender's phone number provided by the user.",
+            )
+        for field, expected in expected_values.items():
+            actual = parameters.get(field)
+            matches = (
+                _numeric_matches(actual, expected)
+                if isinstance(expected, (int, float)) and not isinstance(expected, bool)
+                else str(actual or "").strip() == str(expected)
+            )
+            if not matches:
+                return _blocked_tool_call(
+                    "template_details_mismatch",
+                    f"Template parameter '{field}' must match verified shipment data.",
+                )
+
+    return None
 
 
 def _build_execution_context(state: AgentState) -> ToolExecutionContext:
@@ -114,21 +643,67 @@ def make_agent_node(
 
     def agent_node(state: AgentState) -> dict[str, Any]:
         messages = state.get("messages") or []
-        prompt_messages = [SystemMessage(content=system_prompt), *messages]
+        shipment_details, missing_fields, booking_requested, shipment_active = (
+            _collect_shipment_details(state)
+        )
+        updates: dict[str, Any] = {}
+        if shipment_active:
+            updates.update(
+                shipment_details=shipment_details,
+                missing_fields=missing_fields,
+                booking_requested=booking_requested,
+            )
+            if missing_fields:
+                available_pickup_slots = (
+                    get_available_pickup_slots()
+                    if "pickup_slot" in missing_fields
+                    else ()
+                )
+                updates.update(
+                    messages=[
+                        AIMessage(
+                            content=_missing_details_question(
+                                missing_fields,
+                                available_pickup_slots,
+                            )
+                        )
+                    ],
+                    workflow_status="collecting_details",
+                )
+                return updates
+        if state.get("pending_action") and state.get("approved") is not True:
+            updates.update(
+                messages=[
+                    AIMessage(
+                        content="This action is waiting for trusted operator approval."
+                    )
+                ],
+                workflow_status="awaiting_approval",
+            )
+            return updates
+
+        prompt = system_prompt
+        if shipment_active:
+            prompt += (
+                "\n\nTrusted shipment details extracted from explicit user messages:\n"
+                f"{json.dumps(shipment_details, ensure_ascii=False, sort_keys=True)}\n"
+                f"Booking requested: {booking_requested}.\n"
+                "Use these values exactly. Do not invent or substitute any shipment value."
+            )
+        prompt_messages = [SystemMessage(content=prompt), *messages]
         try:
             reply = bound_model.invoke(prompt_messages)
         except Exception:
+            logger.exception(
+                "Bound chat model invocation failed; returning the generic agent error."
+            )
             reply = AIMessage(
                 content="I ran into an unexpected error while processing your request. Please try again."
             )
-            return {
-                "messages": [reply],
-                "workflow_status": "error",
-            }
+            updates.update(messages=[reply], workflow_status="error")
+            return updates
 
-        updates: dict[str, Any] = {"messages": [reply]}
-        if "shipment_details" in state:
-            updates["missing_fields"] = _compute_safe_missing_fields(state.get("shipment_details") or {})
+        updates["messages"] = [reply]
 
         tool_calls = getattr(reply, "tool_calls", None) or []
         if isinstance(reply, AIMessage) and tool_calls:
@@ -137,6 +712,8 @@ def make_agent_node(
             booking = state.get("booking_result")
             if isinstance(booking, dict) and booking.get("status") == "CONFIRMED":
                 updates["workflow_status"] = "booked"
+            elif state.get("pending_action"):
+                updates["workflow_status"] = "awaiting_approval"
             elif state.get("workflow_status") == "error":
                 updates["workflow_status"] = "error"
             elif state.get("workflow_status") == "unserviceable":
@@ -174,6 +751,7 @@ def make_approval_node(
         return {
             "pending_action": None,
             "approved": False,
+            "operator_approval_status": "not_required",
         }
 
     return approval_node
@@ -189,21 +767,46 @@ def make_tool_node(
         last = state["messages"][-1]
         calls = getattr(last, "tool_calls", None) or []
         pending_action = state.get("pending_action")
+        resumed_action_message = None
         if not calls and state.get("approved") is True and isinstance(pending_action, dict):
-            calls = [pending_action]
+            resumed_call = {
+                "name": pending_action.get("name"),
+                "args": pending_action.get("args"),
+                "id": f"approval_{uuid.uuid4().hex}",
+            }
+            calls = [resumed_call]
+            resumed_action_message = AIMessage(content="", tool_calls=calls)
         context = _build_execution_context(state)
 
         tool_messages: list[ToolMessage] = []
         serviceability_results = copy.deepcopy(state.get("serviceability_results") or {})
         pricing_result = state.get("pricing_result")
         booking_result = state.get("booking_result")
+        whatsapp_result = state.get("whatsapp_result")
         workflow_status = state.get("workflow_status") or "calling_tools"
         operator_approval_status = state.get("operator_approval_status") or "not_required"
+        shipment_details = state.get("shipment_details") or {}
+        booking_requested = state.get("booking_requested") is True
 
         for idx, call in enumerate(calls):
             call_id = call.get("id") or f"call_{idx}"
             call_name = str(call.get("name", ""))
-            raw_outcome = execute_tool_call_safely(call, tool_map, context)
+            raw_args = call.get("args")
+            args = raw_args if isinstance(raw_args, dict) else {}
+            blocked = _check_graph_tool_prerequisites(
+                call_name,
+                args,
+                shipment_details=shipment_details,
+                booking_requested=booking_requested,
+                serviceability_results=serviceability_results,
+                pricing_result=pricing_result,
+                booking_result=booking_result,
+            )
+            raw_outcome = (
+                blocked
+                if blocked is not None
+                else execute_tool_call_safely(call, tool_map, context)
+            )
             safe_outcome = _sanitize_tool_outcome(raw_outcome)
 
             tool_messages.append(
@@ -215,7 +818,6 @@ def make_tool_node(
             )
 
             if call_name == "check_pincode_serviceability":
-                args = call.get("args") or {}
                 pin = str(args.get("pincode", "")).strip()
                 if pin and "error" not in safe_outcome:
                     serviceability_results[pin] = safe_outcome
@@ -246,14 +848,30 @@ def make_tool_node(
                     workflow_status = "error"
                     operator_approval_status = "not_required"
                     pending_action = None
+            elif call_name == "send_whatsapp_template":
+                whatsapp_result = safe_outcome
+                if safe_outcome.get("status") == "SUCCESS":
+                    workflow_status = "booked" if booking_result else "quoted"
+                else:
+                    workflow_status = "error"
             elif safe_outcome.get("status") == "ERROR":
                 workflow_status = "error"
+            elif safe_outcome.get("status") == "BLOCKED":
+                workflow_status = (
+                    "unserviceable"
+                    if safe_outcome.get("error") == "unserviceable_pincode"
+                    else "error"
+                )
 
         return {
-            "messages": tool_messages,
+            "messages": (
+                [resumed_action_message] if resumed_action_message is not None else []
+            )
+            + tool_messages,
             "serviceability_results": serviceability_results,
             "pricing_result": pricing_result,
             "booking_result": booking_result,
+            "whatsapp_result": whatsapp_result,
             "workflow_status": workflow_status,
             "operator_approval_status": operator_approval_status,
             "pending_action": pending_action,
