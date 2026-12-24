@@ -12,6 +12,7 @@ from typing import Any
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command
 
 from app.nodes import (
     make_agent_node,
@@ -62,6 +63,14 @@ if __name__ == "__main__":
     print("SVC-18 Courier Agent ready. Type a message (Ctrl+C to stop).")
     while True:
         out = compiled.invoke({"messages": [HumanMessage(content=input("> "))]}, config)
+        interruptions = out.get("__interrupt__") or ()
+        if interruptions:
+            request = interruptions[0].value
+            print(request.get("message", "Operator approval is required."))
+            approved = input("Approve? (y/n) ").strip().lower() == "y"
+            out = compiled.invoke(Command(resume={"approved": approved}), config)
+            print(out["messages"][-1].content)
+            continue
         if out.get("pending_action"):
             print(f"Needs your approval: {out['pending_action']}")
             if input("Approve? (y/n) ").strip().lower() == "y":

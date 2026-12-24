@@ -1,7 +1,8 @@
 """HTTP API for your agent (Day 12). Run: uvicorn app.api:app --reload"""
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from langchain_core.messages import HumanMessage
+from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from app.graph import build_graph
@@ -26,19 +27,75 @@ def health():
     return {"ok": True}
 
 
+def _interrupt_requests(snapshot) -> list[dict]:
+    requests = []
+    for task in snapshot.tasks:
+        for interruption in task.interrupts:
+            if isinstance(interruption.value, dict):
+                requests.append(interruption.value)
+    return requests
+
+
+def _graph_response(out: dict) -> dict:
+    interruptions = out.get("__interrupt__") or ()
+    if interruptions:
+        request = interruptions[0].value
+        return {
+            "reply": request.get("message", "Operator approval is required."),
+            "pending_action": request.get("pending_action"),
+            "approval_request": request,
+        }
+    return {
+        "reply": out["messages"][-1].content,
+        "pending_action": out.get("pending_action"),
+    }
+
+
 @app.post("/chat")
 def chat(body: ChatIn):
-    out = graph.invoke({"messages": [HumanMessage(content=body.message)]}, {"configurable": {"thread_id": body.thread_id}})
-    return {"reply": out["messages"][-1].content, "pending_action": out.get("pending_action")}
+    config = {"configurable": {"thread_id": body.thread_id}}
+    if _interrupt_requests(graph.get_state(config)):
+        raise HTTPException(
+            status_code=409,
+            detail="This thread is waiting for operator approval. Use /approve first.",
+        )
+    out = graph.invoke({"messages": [HumanMessage(content=body.message)]}, config)
+    return _graph_response(out)
 
 
 @app.post("/approve")
 def approve(body: ApproveIn):
     config = {"configurable": {"thread_id": body.thread_id}}
+    snapshot = graph.get_state(config)
+    interruptions = _interrupt_requests(snapshot)
+    if interruptions:
+        request = interruptions[0]
+        if request.get("type") == "booking_approval":
+            out = graph.invoke(Command(resume={"approved": body.approve}), config)
+            return _graph_response(out)
+
+    values = snapshot.values
+    pending_action = values.get("pending_action")
+    if (
+        not isinstance(pending_action, dict)
+        or values.get("operator_approval_status") != "pending"
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="There is no pending approval for this thread.",
+        )
     if not body.approve:
-        graph.update_state(config, {"pending_action": None})
+        graph.update_state(
+            config,
+            {
+                "pending_action": None,
+                "approved": False,
+                "operator_approval_status": "rejected",
+                "workflow_status": "rejected",
+            },
+        )
         return {"reply": "Okay, I won't do that.", "pending_action": None}
     # Run the waiting tool call, then let the agent answer.
     graph.update_state(config, {"approved": True}, as_node="agent")
     out = graph.invoke(None, config)
-    return {"reply": out["messages"][-1].content, "pending_action": out.get("pending_action")}
+    return _graph_response(out)

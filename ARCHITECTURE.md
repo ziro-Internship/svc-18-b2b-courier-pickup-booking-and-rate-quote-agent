@@ -2,7 +2,7 @@
 
 ## Scope and implementation status
 
-This document describes the intended courier booking workflow for SVC-18. The current repository has a LangGraph chat/tool prototype in `app/graph.py`; its present `AgentState` contains `messages`, `pending_action`, and `approved`. The courier-specific fields and nodes below are the planned workflow contract and should not be read as already implemented behavior.
+This document describes the courier workflow and its current implementation. The compiled LangGraph in `app/graph.py` uses the agent, guarded tool, and approval nodes in `app/nodes.py`; the state keys are defined in `app/state.py`. The node names below describe logical responsibilities, not a separate set of graph nodes.
 
 All available project data is synthetic/mock data. In particular, pincode-like values are fictional identifiers, not verified Indian pincodes or evidence that a location is serviceable. The rate card and pickup availability are demonstration values only. No real courier rate or coverage claim is made here.
 
@@ -33,7 +33,7 @@ The workflow should keep the following values in its state as information is col
 | --- | --- |
 | `collect_details` | Ask for required pickup/delivery pincodes, actual weight, dimensions, COD amount if any, and pickup preference. Preserve known values and ask only for missing or invalid details. |
 | `check_serviceability` | Validate pincode format and look up the pickup and delivery identifiers in the synthetic pincode dataset. Stop the booking path if either lookup fails or is marked out of delivery area under the mock rules. |
-| `calculate_rate` | Compute volumetric and chargeable weight, find the destination zone's mock rate card, and build a transparent quote breakdown in INR. |
+| `calculate_rate` | Invoke the deterministic Python `calc_shipping_rate` tool to compute the quote breakdown. The LLM does not perform shipping arithmetic. |
 | `confirm_booking` | Present the quote and ask the customer to accept or reject it. If a threshold is met, request operator approval before committing a booking. |
 | `book_pickup` | Verify the selected synthetic pickup slot still has capacity, then create a demo booking result and `booking_id`. If capacity is unavailable or the operation fails, report the error and return to slot selection or end safely. |
 
@@ -83,7 +83,9 @@ Operator approval is mandatory when **COD amount exceeds ₹50,000 OR actual pac
 - **Rejected:** set `approval_status = "rejected"`, tell the customer the request cannot proceed, and do not create a booking or consume pickup capacity.
 - **No decision yet:** leave the request pending and do not call the booking operation.
 
-The existing prototype has a generic tool approval mechanism (`pending_action`/`approved`), but these courier-specific thresholds and paths are requirements for the planned workflow, not current implemented checks.
+High-risk `book_pickup` calls use LangGraph `interrupt()` with the thread checkpointer. The API resumes the same thread with `Command(resume=...)`; a rejected decision records `operator_approval_status = "rejected"` and terminates without running the booking tool. The fixed actual-weight threshold is 50 kg, and the COD threshold is strictly above INR 50,000. Either or both conditions are handled by the same approval decision.
+
+Quotes shown as verified are formatted from a matching result produced by `calc_shipping_rate`. A `search_rate_card` result or plain LLM response is not accepted as a calculated quote.
 
 ## Business rules and synthetic data
 
@@ -120,8 +122,8 @@ Offer only slots whose `status` is available and whose `booked_count` is less th
 
 ## Future improvements
 
-- Implement the courier-specific `AgentState` fields, graph nodes, conditional edges, and persistence in the application.
-- Add unit and integration tests for slab boundaries, volumetric weight, threshold equality, rejection, serviceability, and concurrent slot selection.
+- Replace the default in-memory `MemorySaver` with a durable checkpointer for multi-process deployments.
+- Continue expanding unit and integration tests for slab boundaries, volumetric weight, serviceability, and concurrent slot selection.
 - Make the volumetric divisor, units, rounding, and surcharge ordering explicit configuration backed by documented mock rules.
 - Replace CSV lookups with a database and atomic slot reservations when the project is ready for persistent multi-user use.
 - Integrate real courier APIs and operational databases only with authorized credentials, documented carrier terms, secure secret storage, and verified serviceability/rates. Until then, all project datasets and results remain synthetic/mock and must not be presented as live courier information.

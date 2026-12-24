@@ -29,6 +29,33 @@ python -m app.graph             # chat in the terminal
 uvicorn app.api:app --reload    # or run the API on http://localhost:8000
 ```
 
+## Courier request details
+For a quote or pickup booking, provide missing details in labeled form so the
+graph can carry them across turns without guessing:
+```text
+Pickup pincode: 900008
+Delivery pincode: 900008
+Weight: 2 kg
+Dimensions: 20 x 15 x 10 cm
+COD amount: INR 1200
+Sender name: Asha
+Sender phone: 9876543210
+Pickup address: 12 Industrial Estate
+Pickup slot: 10:00-13:00
+```
+The graph asks for missing values before running shipment tools. Quotes are
+verified only from the Python `calc_shipping_rate` tool; `search_rate_card` or
+LLM text alone cannot produce a quote. A booking with COD above INR 50,000 or
+actual shipment weight above 50 kg pauses for `/approve` with the same
+`thread_id`; exactly 50 kg does not require approval. `/approve` rejection
+resumes the graph into a terminal rejected state without creating a booking or
+consuming slot capacity. WhatsApp notifications use the mock provider in
+development. The built-in `OfflineLLM` is a basic lookup/message demo; use a
+configured model or the scripted test LLM for courier workflows.
+Pickup slots are read from active database slots with remaining capacity; the
+seeded defaults are `10:00-13:00` and `14:00-18:00`. Capacity is checked again
+atomically when a booking is created.
+
 ## Tests and evals
 ```bash
 pytest -q

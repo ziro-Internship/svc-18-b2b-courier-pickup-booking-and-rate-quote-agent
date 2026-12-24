@@ -4,6 +4,7 @@ import sqlite3
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
+from langgraph.types import Command
 
 from app.nodes import _booking_intent_from_text, _extract_details_from_text
 import app.tools.booking as booking_module
@@ -41,11 +42,11 @@ def _config(thread_id):
     return {"configurable": {"thread_id": thread_id}}
 
 
-def _complete_pickup_details(cod_amount):
+def _complete_pickup_details(cod_amount, weight=2.0):
     return (
         "Pickup pincode: 900008\n"
         "Delivery pincode: 900008\n"
-        "Weight: 2 kg\n"
+        f"Weight: {weight} kg\n"
         "Dimensions: 20 x 15 x 10 cm\n"
         f"COD amount: INR {cod_amount}\n"
         "Sender name: Asha\n"
@@ -62,6 +63,47 @@ def _quote_details(cod_amount):
         "Weight: 2 kg\n"
         "Dimensions: 20 x 15 x 10 cm\n"
         f"COD amount: INR {cod_amount}"
+    )
+
+
+def _booking_flow_llm(weight, cod_amount):
+    rate_call = _call(
+        "calc_shipping_rate",
+        {
+            "weight_kg": weight,
+            "length_cm": 20.0,
+            "width_cm": 15.0,
+            "height_cm": 10.0,
+            "zone": "B",
+            "is_oda": False,
+            "cod_amount": float(cod_amount),
+        },
+        "day11-rate",
+    )
+    booking_call = _call(
+        "book_pickup",
+        {
+            "sender_name": "Asha",
+            "sender_phone": "9876543210",
+            "pickup_address": "12 Industrial Estate",
+            "pickup_pincode": "900008",
+            "slot_time": "10:00-13:00",
+            "chargeable_weight": weight,
+            "cod_amount": float(cod_amount),
+        },
+        "day11-booking",
+    )
+    return ScriptedLLM(
+        AIMessage(
+            content="",
+            tool_calls=[
+                _call("check_pincode_serviceability", {"pincode": "900008"}, "day11-pickup"),
+                _call("check_pincode_serviceability", {"pincode": "900008"}, "day11-delivery"),
+            ],
+        ),
+        AIMessage(content="", tool_calls=[rate_call]),
+        AIMessage(content="", tool_calls=[booking_call]),
+        AIMessage(content="Pickup confirmed."),
     )
 
 
@@ -199,10 +241,45 @@ def test_quote_only_request_still_calculates_shipping_price(tmp_path, monkeypatc
 
     assert result["booking_requested"] is False
     assert result["pricing_result"]["total_inr"] > 0
+    assert "Verified quote returned by calc_shipping_rate" in result["messages"][-1].content
+    displayed_quote = json.loads(result["messages"][-1].content.split("\n", 1)[1])
+    assert displayed_quote["total_inr"] == result["pricing_result"]["total_inr"]
     assert not any(
         isinstance(message, ToolMessage) and message.name == "book_pickup"
         for message in result["messages"]
     )
+
+
+def test_unverified_llm_quote_and_rate_card_lookup_are_not_presented_as_quotes():
+    request = HumanMessage(
+        content="I only want a rate quote.\n" + _quote_details(1200)
+    )
+    scripted_replies = (
+        (AIMessage(content="Your verified quote is INR 123.45."),),
+        (
+            AIMessage(
+                content="",
+                tool_calls=[
+                    _call(
+                        "search_rate_card",
+                        {"zone": "B", "weight_kg": 2.0},
+                        "rate-card-only",
+                    )
+                ],
+            ),
+            AIMessage(content="Your verified quote is INR 123.45."),
+        ),
+    )
+
+    for index, responses in enumerate(scripted_replies):
+        graph = build_graph(llm=ScriptedLLM(*responses))
+        result = graph.invoke(
+            {"messages": [request]},
+            _config(f"day11-unverified-quote-{index}"),
+        )
+        assert result.get("pricing_result") is None
+        assert "No quote has been calculated" in result["messages"][-1].content
+        assert "123.45" not in result["messages"][-1].content
 
 
 def test_send_message_waits_for_trusted_operator_approval():
@@ -897,27 +974,99 @@ def test_high_cod_booking_waits_for_trusted_approval_and_resumes(tmp_path, monke
         config,
     )
 
-    assert waiting["booking_result"]["status"] == "APPROVAL_REQUIRED"
-    assert waiting["workflow_status"] == "awaiting_approval"
-    assert waiting["pending_action"]["name"] == "book_pickup"
-    original_call_id = waiting["pending_action"]["id"]
+    interruption = waiting["__interrupt__"][0].value
+    assert interruption["type"] == "booking_approval"
+    assert interruption["pending_action"]["name"] == "book_pickup"
+    assert any("COD amount" in reason for reason in interruption["reasons"])
     with sqlite3.connect(str(db_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 0
 
-    graph.update_state(config, {"approved": True}, as_node="agent")
-    approved = graph.invoke(None, config)
+    approved = graph.invoke(Command(resume={"approved": True}), config)
 
     assert approved["booking_result"]["status"] == "CONFIRMED"
     assert approved.get("pending_action") is None
     assert approved["operator_approval_status"] == "not_required"
     assert approved["workflow_status"] == "booked"
-    resumed_call, resumed_result = llm.invocations[-1][-2:]
-    assert isinstance(resumed_call, AIMessage)
-    assert resumed_call.tool_calls[0]["id"] != original_call_id
-    assert isinstance(resumed_result, ToolMessage)
-    assert resumed_result.tool_call_id == resumed_call.tool_calls[0]["id"]
     with sqlite3.connect(str(db_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 1
+
+
+def test_heavy_cargo_threshold_boundary_and_combined_approval(tmp_path, monkeypatch):
+    for weight, cod_amount, should_interrupt in (
+        (50.0, 0, False),
+        (50.1, 0, True),
+        (50.1, 60000, True),
+    ):
+        db_path = tmp_path / f"day11-{weight}-{cod_amount}.db"
+        init_db(db_path)
+        monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+        llm = _booking_flow_llm(weight, cod_amount)
+        graph = build_graph(llm=llm)
+        config = _config(f"day11-weight-{weight}-cod-{cod_amount}")
+        waiting = graph.invoke(
+            {
+                "messages": [
+                    HumanMessage(
+                        content=(
+                            "Please quote and book a courier pickup.\n"
+                            + _complete_pickup_details(cod_amount, weight)
+                        )
+                    )
+                ]
+            },
+            config,
+        )
+
+        if should_interrupt:
+            interruption = waiting["__interrupt__"][0].value
+            assert interruption["type"] == "booking_approval"
+            assert any("weight" in reason for reason in interruption["reasons"])
+            if cod_amount > 50000:
+                assert any("COD amount" in reason for reason in interruption["reasons"])
+            with sqlite3.connect(str(db_path)) as connection:
+                assert connection.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 0
+            result = graph.invoke(Command(resume={"approved": True}), config)
+        else:
+            assert not waiting.get("__interrupt__")
+            result = waiting
+
+        assert result["booking_result"]["status"] == "CONFIRMED"
+        with sqlite3.connect(str(db_path)) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 1
+
+
+def test_rejected_booking_interrupt_never_writes_or_consumes_capacity(tmp_path, monkeypatch):
+    db_path = tmp_path / "day11-rejected.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    graph = build_graph(llm=_booking_flow_llm(50.1, 60000))
+    config = _config("day11-rejected-booking")
+    waiting = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content=(
+                        "Please quote and book a courier pickup.\n"
+                        + _complete_pickup_details(60000, 50.1)
+                    )
+                )
+            ]
+        },
+        config,
+    )
+    assert waiting["__interrupt__"]
+
+    rejected = graph.invoke(Command(resume={"approved": False}), config)
+
+    assert rejected["booking_result"]["status"] == "REJECTED"
+    assert rejected["operator_approval_status"] == "rejected"
+    assert rejected["workflow_status"] == "rejected"
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT booked_count FROM pickup_slots WHERE slot_time = ?",
+            ("10:00-13:00",),
+        ).fetchone()[0] == 0
 
 
 def test_tool_and_llm_errors_are_handled_without_leaking_tool_exception(caplog):

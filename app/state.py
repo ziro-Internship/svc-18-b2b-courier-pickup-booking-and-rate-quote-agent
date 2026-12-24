@@ -16,15 +16,21 @@ class AgentState(TypedDict, total=False):
     shipment_details: dict[str, Any]
     # Names of required fields still missing before quoting or booking.
     missing_fields: list[str]
+    # True only after the user explicitly requests a pickup booking.
+    booking_requested: bool
     # Map of checked 6-digit pincode -> serviceability tool response dict.
     serviceability_results: dict[str, dict[str, Any]]
     # Latest deterministic pricing breakdown returned by calc_shipping_rate.
     pricing_result: dict[str, Any] | None
+    # Exact validated inputs used for the latest calc_shipping_rate result.
+    pricing_request: dict[str, Any] | None
     # Latest booking response returned by book_pickup.
     booking_result: dict[str, Any] | None
+    # Latest transactional notification result returned by send_whatsapp_template.
+    whatsapp_result: dict[str, Any] | None
     # Trusted external approval state: "not_required" | "pending" | "approved" | "rejected".
     operator_approval_status: str
-    # Optional explicitly configured heavy-cargo threshold in kg (never invented).
+    # Legacy threshold metadata; booking approval always uses the fixed 50 kg rule.
     heavy_cargo_threshold_kg: float | None
     # Explicit flag set externally when heavy cargo requires operator review.
     heavy_cargo_flagged: bool

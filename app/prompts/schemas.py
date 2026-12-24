@@ -5,6 +5,7 @@ from typing import Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 COD_APPROVAL_THRESHOLD_INR: float = 50000.0
+HEAVY_CARGO_APPROVAL_THRESHOLD_KG: float = 50.0
 
 _QUOTE_REQUIRED_FIELDS: tuple[str, ...] = (
     "pickup_pincode",
@@ -173,36 +174,34 @@ def compute_missing_fields(
 def evaluate_approval_requirements(
     shipment: ShipmentDetails,
     *,
-    heavy_cargo_threshold_kg: Optional[float] = None,
+    heavy_cargo_threshold_kg: Optional[float] = HEAVY_CARGO_APPROVAL_THRESHOLD_KG,
     heavy_cargo_flagged: bool = False,
 ) -> tuple[bool, Optional[str]]:
     """Evaluate COD and heavy-cargo operator-approval rules.
 
-    Equality to a threshold does not exceed it. No heavy-cargo threshold is
-    invented when ``heavy_cargo_threshold_kg`` is ``None``; callers may pass
-    an explicitly configured threshold or set ``heavy_cargo_flagged=True`` to
-    route potential heavy cargo for operator review.
+    Equality to a threshold does not exceed it. The SVC-18 heavy-cargo
+    threshold is fixed at 50 kg; the legacy threshold argument is validated
+    but does not override this mandatory rule.
     """
     reasons: list[str] = []
 
     if shipment.cod_amount is not None and shipment.cod_amount > COD_APPROVAL_THRESHOLD_INR:
         reasons.append(f"COD amount exceeds INR {int(COD_APPROVAL_THRESHOLD_INR):,}.")
 
-    if heavy_cargo_threshold_kg is not None:
-        if heavy_cargo_threshold_kg <= 0 or not math.isfinite(heavy_cargo_threshold_kg):
-            raise ValueError("heavy_cargo_threshold_kg must be a finite number greater than 0.")
-        if (
-            shipment.actual_weight_kg is not None
-            and shipment.actual_weight_kg > heavy_cargo_threshold_kg
-        ):
-            reasons.append(
-                f"Actual weight ({shipment.actual_weight_kg} kg) exceeds configured "
-                f"heavy-cargo threshold ({heavy_cargo_threshold_kg} kg)."
-            )
-    elif heavy_cargo_flagged:
+    if heavy_cargo_threshold_kg is not None and (
+        heavy_cargo_threshold_kg <= 0 or not math.isfinite(heavy_cargo_threshold_kg)
+    ):
+        raise ValueError("heavy_cargo_threshold_kg must be a finite number greater than 0.")
+    if (
+        shipment.actual_weight_kg is not None
+        and shipment.actual_weight_kg > HEAVY_CARGO_APPROVAL_THRESHOLD_KG
+    ):
         reasons.append(
-            "Heavy cargo flagged for operator review (no configured weight threshold)."
+            f"Actual weight ({shipment.actual_weight_kg} kg) exceeds fixed "
+            f"heavy-cargo threshold ({HEAVY_CARGO_APPROVAL_THRESHOLD_KG} kg)."
         )
+    if heavy_cargo_flagged:
+        reasons.append("Heavy cargo independently flagged for operator review.")
 
     if reasons:
         return True, " ".join(reasons)

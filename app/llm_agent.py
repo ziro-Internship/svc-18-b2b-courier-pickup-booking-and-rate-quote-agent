@@ -8,21 +8,36 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 import json
 import math
+import re
 from typing import Any
 
 from dotenv import load_dotenv
-from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.tools import BaseTool
 from pydantic import ValidationError
 
 from app.llm import get_llm
-from app.prompts.schemas import COD_APPROVAL_THRESHOLD_INR
+from app.prompts.schemas import (
+    COD_APPROVAL_THRESHOLD_INR,
+    HEAVY_CARGO_APPROVAL_THRESHOLD_KG,
+)
 from app.prompts.system import SYSTEM_PROMPT
 from app.tools import TOOLS
 
 load_dotenv()
 
 DEFAULT_MAX_ITERATIONS = 6
+_QUOTE_REQUEST_PATTERN = re.compile(
+    r"\b(?:quote|rate\s+quote|shipping\s+(?:rate|price|cost)|"
+    r"price\s+estimate|rate\s+estimate)\b",
+    re.IGNORECASE,
+)
 
 # Keys the LLM must never supply to self-approve or bypass operator review.
 _FORBIDDEN_APPROVAL_KEYS: frozenset[str] = frozenset({
@@ -49,7 +64,8 @@ class ToolExecutionContext:
     pickup_pincode: str | None = None
     delivery_pincode: str | None = None
     operator_approved: bool = False
-    heavy_cargo_threshold_kg: float | None = None
+    # Retained for compatibility; the booking guard uses the fixed 50 kg policy.
+    heavy_cargo_threshold_kg: float | None = HEAVY_CARGO_APPROVAL_THRESHOLD_KG
     heavy_cargo_flagged: bool = False
     cod_amount: float = 0.0
     actual_weight_kg: float | None = None
@@ -70,6 +86,42 @@ def _find_forbidden_approval_key(value: Any) -> str | None:
             if found is not None:
                 return found
     return None
+
+
+def _format_tool_verified_quote(
+    messages: Sequence[BaseMessage],
+    tool_results: Sequence[dict[str, Any]],
+    fallback: str,
+) -> str:
+    quote_requested = any(
+        isinstance(message, HumanMessage)
+        and isinstance(message.content, str)
+        and _QUOTE_REQUEST_PATTERN.search(message.content)
+        for message in messages
+    )
+    if not quote_requested:
+        return fallback
+
+    for result in reversed(tool_results):
+        output = result.get("output")
+        total = output.get("total_inr") if isinstance(output, dict) else None
+        if (
+            result.get("name") == "calc_shipping_rate"
+            and isinstance(output, dict)
+            and output.get("currency") == "INR"
+            and isinstance(total, (int, float))
+            and not isinstance(total, bool)
+            and math.isfinite(float(total))
+            and total >= 0
+        ):
+            return (
+                "Verified quote returned by calc_shipping_rate:\n"
+                + json.dumps(output, ensure_ascii=False, sort_keys=True)
+            )
+    return (
+        "I can't provide a verified quote because no calc_shipping_rate "
+        "result is available. No quote has been calculated."
+    )
 
 
 def get_tool_map(tools: Sequence[BaseTool] = TOOLS) -> dict[str, BaseTool]:
@@ -218,48 +270,43 @@ def _check_booking_guardrail(
     if context.operator_approved is True:
         return None
 
+    reasons: list[str] = []
     cod_value = max(float(context.cod_amount), float(validated_args.get("cod_amount", 0.0)))
     if cod_value > COD_APPROVAL_THRESHOLD_INR:
+        reasons.append(f"COD amount (INR {cod_value:,.2f}) exceeds INR {COD_APPROVAL_THRESHOLD_INR:,.0f}")
+
+    if context.heavy_cargo_flagged:
+        reasons.append("heavy cargo is flagged for operator review")
+
+    if context.heavy_cargo_threshold_kg is not None and (
+        not math.isfinite(context.heavy_cargo_threshold_kg)
+        or context.heavy_cargo_threshold_kg <= 0
+    ):
+        return {
+            "status": "BLOCKED",
+            "error": "invalid_configuration",
+            "message": "heavy_cargo_threshold_kg must be a finite number greater than 0.",
+        }
+    threshold = HEAVY_CARGO_APPROVAL_THRESHOLD_KG
+    weight = (
+        context.actual_weight_kg
+        if context.actual_weight_kg is not None
+        else validated_args.get("chargeable_weight")
+    )
+    if weight is not None and float(weight) > threshold:
+        reasons.append(
+            f"shipment weight ({weight} kg) exceeds {threshold:g} kg"
+        )
+
+    if reasons:
         return {
             "status": "APPROVAL_REQUIRED",
             "error": "operator_approval_required",
             "message": (
-                f"COD amount (INR {cod_value:,.2f}) exceeds INR "
-                f"{int(COD_APPROVAL_THRESHOLD_INR):,}; operator approval is required before booking."
+                "; ".join(reasons)
+                + "; operator approval is required before booking."
             ),
         }
-
-    if context.heavy_cargo_flagged:
-        return {
-            "status": "APPROVAL_REQUIRED",
-            "error": "operator_approval_required",
-            "message": "Heavy cargo requires operator approval before booking.",
-        }
-
-    if context.heavy_cargo_threshold_kg is not None:
-        if (
-            not math.isfinite(context.heavy_cargo_threshold_kg)
-            or context.heavy_cargo_threshold_kg <= 0
-        ):
-            return {
-                "status": "BLOCKED",
-                "error": "invalid_configuration",
-                "message": "heavy_cargo_threshold_kg must be a finite number greater than 0.",
-            }
-        weight = (
-            context.actual_weight_kg
-            if context.actual_weight_kg is not None
-            else validated_args.get("chargeable_weight")
-        )
-        if weight is not None and float(weight) > context.heavy_cargo_threshold_kg:
-            return {
-                "status": "APPROVAL_REQUIRED",
-                "error": "operator_approval_required",
-                "message": (
-                    f"Shipment weight ({weight} kg) exceeds configured threshold "
-                    f"({context.heavy_cargo_threshold_kg} kg); operator approval is required."
-                ),
-            }
 
     return None
 
@@ -386,9 +433,19 @@ def run_tool_calling_loop(
 
         tool_calls = getattr(response, "tool_calls", None) or []
         if not isinstance(response, AIMessage) or not tool_calls:
+            final_message = (
+                response.content
+                if hasattr(response, "content")
+                else str(response)
+            )
+            final_message = _format_tool_verified_quote(
+                convo,
+                tool_results,
+                final_message,
+            )
             return {
                 "status": "COMPLETED",
-                "final_message": response.content if hasattr(response, "content") else str(response),
+                "final_message": final_message,
                 "messages": convo,
                 "tool_results": tool_results,
                 "iterations": iterations,

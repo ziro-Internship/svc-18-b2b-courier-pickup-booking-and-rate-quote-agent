@@ -1,4 +1,5 @@
 """Offline unit tests for Day 8: system prompt, Pydantic schemas, binding, and guardrails."""
+import json
 import sqlite3
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -16,6 +17,7 @@ from app.llm_agent import (
 )
 from app.prompts.schemas import (
     COD_APPROVAL_THRESHOLD_INR,
+    HEAVY_CARGO_APPROVAL_THRESHOLD_KG,
     ShipmentDetails,
     ShipmentExtractionResult,
     build_extraction_result,
@@ -134,12 +136,12 @@ def test_approval_thresholds_cod_and_heavy_cargo():
     assert req is True
     assert "50,000" in reason
 
-    # No invented threshold when unconfigured
     normal_weight = ShipmentDetails(actual_weight_kg=60.0)
-    req_unconfigured, _ = evaluate_approval_requirements(normal_weight)
-    assert req_unconfigured is False
+    req_unconfigured, reason_unconfigured = evaluate_approval_requirements(normal_weight)
+    assert req_unconfigured is True
+    assert str(HEAVY_CARGO_APPROVAL_THRESHOLD_KG) in reason_unconfigured
 
-    # Flagged explicitly for operator review when unconfigured
+    # Explicit flags remain an independent reason for review.
     req_flagged, reason_flagged = evaluate_approval_requirements(
         normal_weight,
         heavy_cargo_flagged=True,
@@ -147,17 +149,35 @@ def test_approval_thresholds_cod_and_heavy_cargo():
     assert req_flagged is True
     assert "operator review" in reason_flagged
 
-    # Configured threshold uses strict greater-than
+    # The fixed threshold uses strict greater-than.
     req_at_weight, _ = evaluate_approval_requirements(
         ShipmentDetails(actual_weight_kg=50.0),
-        heavy_cargo_threshold_kg=50.0,
     )
     req_over_weight, _ = evaluate_approval_requirements(
         ShipmentDetails(actual_weight_kg=50.1),
-        heavy_cargo_threshold_kg=50.0,
     )
     assert req_at_weight is False
     assert req_over_weight is True
+    req_at_weight_with_legacy_override, _ = evaluate_approval_requirements(
+        ShipmentDetails(actual_weight_kg=50.0),
+        heavy_cargo_threshold_kg=40.0,
+    )
+    req_over_weight_with_legacy_override, _ = evaluate_approval_requirements(
+        ShipmentDetails(actual_weight_kg=50.1),
+        heavy_cargo_threshold_kg=100.0,
+    )
+    assert req_at_weight_with_legacy_override is False
+    assert req_over_weight_with_legacy_override is True
+
+    req_both, reason_both = evaluate_approval_requirements(
+        ShipmentDetails(
+            actual_weight_kg=50.1,
+            cod_amount=COD_APPROVAL_THRESHOLD_INR + 1,
+        )
+    )
+    assert req_both is True
+    assert "COD amount" in reason_both
+    assert "actual weight" in reason_both.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -420,8 +440,27 @@ def test_tool_calling_loop_executes_serviceability_then_pricing():
         "check_pincode_serviceability",
         "calc_shipping_rate",
     ]
-    assert result["final_message"] == "Final quote ready."
+    assert "Verified quote returned by calc_shipping_rate" in result["final_message"]
+    displayed_quote = json.loads(result["final_message"].split("\n", 1)[1])
+    assert displayed_quote["total_inr"] == result["tool_results"][-1]["output"]["total_inr"]
     assert result["context"].serviceable is True
+
+
+def test_tool_calling_loop_does_not_return_unverified_quote_text():
+    class _PlainQuoteLLM:
+        def bind_tools(self, _tools):
+            return self
+
+        def invoke(self, _messages):
+            return AIMessage(content="Your verified quote is INR 123.45.")
+
+    result = run_tool_calling_loop(
+        [HumanMessage(content="Please quote this shipment.")],
+        llm=_PlainQuoteLLM(),
+    )
+
+    assert "no calc_shipping_rate result is available" in result["final_message"]
+    assert "123.45" not in result["final_message"]
 
 
 # ---------------------------------------------------------------------------

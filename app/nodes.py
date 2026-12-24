@@ -13,8 +13,14 @@ import re
 import uuid
 from typing import Any, Literal
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.tools import BaseTool
+from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from app.llm_agent import (
@@ -24,7 +30,12 @@ from app.llm_agent import (
     get_tool_map,
 )
 from app.policies.index import POLICY_DISCLAIMER
-from app.prompts.schemas import ShipmentDetails, compute_missing_fields
+from app.prompts.schemas import (
+    COD_APPROVAL_THRESHOLD_INR,
+    HEAVY_CARGO_APPROVAL_THRESHOLD_KG,
+    ShipmentDetails,
+    compute_missing_fields,
+)
 from app.prompts.system import SYSTEM_PROMPT
 from app.state import AgentState
 from app.tools import NEEDS_APPROVAL, TOOLS
@@ -99,6 +110,11 @@ _BOOKING_REQUEST_PATTERNS = (
         r"(?:a|the)\s+(?:booking|reservation)\b",
         re.IGNORECASE,
     ),
+)
+_QUOTE_REQUEST_PATTERN = re.compile(
+    r"\b(?:quote|rate\s+quote|shipping\s+(?:rate|price|cost)|"
+    r"price\s+estimate|rate\s+estimate)\b",
+    re.IGNORECASE,
 )
 _POLICY_QUESTION_PATTERNS = (
     re.compile(
@@ -338,16 +354,16 @@ def _collect_shipment_details(state: AgentState) -> tuple[dict[str, Any], list[s
         if intent is not None:
             booking_requested = intent
     latest_text = texts[-1] if texts else ""
-    if _is_policy_question(latest_text):
+    latest_booking_intent = _booking_intent_from_text(latest_text)
+    if (
+        _is_policy_question(latest_text)
+        and _QUOTE_REQUEST_PATTERN.search(latest_text) is None
+        and latest_booking_intent is not True
+    ):
         return details, [], booking_requested, False
 
-    shipment_requested = bool(details) or any(
-        re.search(
-            r"\b(?:courier|shipment|parcel|pickup|delivery|shipping|quote|rate|COD)\b",
-            text,
-            re.IGNORECASE,
-        )
-        for text in texts
+    shipment_requested = bool(details) or booking_requested or any(
+        _QUOTE_REQUEST_PATTERN.search(text) for text in texts
     )
     if not shipment_requested:
         return details, [], booking_requested, False
@@ -445,6 +461,76 @@ def _numeric_matches(actual: Any, expected: Any) -> bool:
     return math.isclose(float(actual), float(expected), rel_tol=0.0, abs_tol=1e-9)
 
 
+def _verified_quote_matches(
+    shipment_details: dict[str, Any],
+    pricing_result: dict[str, Any] | None,
+    pricing_request: dict[str, Any] | None,
+    serviceability_results: dict[str, dict[str, Any]],
+) -> bool:
+    if not isinstance(pricing_result, dict) or not isinstance(pricing_request, dict):
+        return False
+    try:
+        shipment = ShipmentDetails.model_validate(shipment_details)
+    except ValidationError:
+        return False
+
+    for shipment_field, request_field in (
+        ("actual_weight_kg", "weight_kg"),
+        ("length_cm", "length_cm"),
+        ("width_cm", "width_cm"),
+        ("height_cm", "height_cm"),
+        ("cod_amount", "cod_amount"),
+    ):
+        expected = getattr(shipment, shipment_field)
+        if expected is None or not _numeric_matches(
+            pricing_request.get(request_field), expected
+        ):
+            return False
+
+    delivery_record = serviceability_results.get(shipment.delivery_pincode or "")
+    if not isinstance(delivery_record, dict) or delivery_record.get("serviceable") is not True:
+        return False
+    zone = delivery_record.get("zone")
+    is_oda = delivery_record.get("is_oda")
+    if (
+        not isinstance(zone, str)
+        or str(pricing_request.get("zone", "")).strip().upper() != zone.strip().upper()
+        or pricing_request.get("is_oda") is not is_oda
+    ):
+        return False
+
+    total = pricing_result.get("total_inr")
+    return (
+        pricing_result.get("currency") == "INR"
+        and isinstance(total, (int, float))
+        and not isinstance(total, bool)
+        and math.isfinite(float(total))
+        and total >= 0
+    )
+
+
+def _format_verified_quote(
+    pricing_result: dict[str, Any],
+    booking_result: dict[str, Any] | None = None,
+) -> str:
+    parts = []
+    if isinstance(booking_result, dict) and booking_result.get("status") == "CONFIRMED":
+        parts.append(
+            "Pickup confirmed by book_pickup"
+            + (
+                f" (AWB: {booking_result['awb']})"
+                if isinstance(booking_result.get("awb"), str)
+                else ""
+            )
+            + "."
+        )
+    parts.append(
+        "Verified quote returned by calc_shipping_rate:\n"
+        + json.dumps(pricing_result, ensure_ascii=False, sort_keys=True)
+    )
+    return "\n\n".join(parts)
+
+
 def _phone_digits(phone: Any) -> str:
     if not isinstance(phone, str):
         return ""
@@ -471,6 +557,7 @@ def _check_graph_tool_prerequisites(
     booking_requested: bool,
     serviceability_results: dict[str, dict[str, Any]],
     pricing_result: dict[str, Any] | None,
+    pricing_request: dict[str, Any] | None,
     booking_result: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
     shipment = ShipmentDetails.model_validate(shipment_details)
@@ -528,10 +615,15 @@ def _check_graph_tool_prerequisites(
                 "missing_booking_details",
                 "Collect all required pickup booking details before booking.",
             )
-        if not isinstance(pricing_result, dict):
+        if not _verified_quote_matches(
+            shipment_details,
+            pricing_result,
+            pricing_request,
+            serviceability_results,
+        ):
             return _blocked_tool_call(
                 "pricing_required",
-                "Calculate the shipment rate before booking so chargeable weight is verified.",
+                "Calculate a matching shipment rate with calc_shipping_rate before booking.",
             )
         for pin in (shipment.pickup_pincode, shipment.delivery_pincode):
             result = serviceability_results.get(pin or "")
@@ -597,10 +689,15 @@ def _check_graph_tool_prerequisites(
                 "slot": booking_result.get("slot"),
             }
         elif template == "rate_quote":
-            if not isinstance(pricing_result, dict):
+            if not _verified_quote_matches(
+                shipment_details,
+                pricing_result,
+                pricing_request,
+                serviceability_results,
+            ):
                 return _blocked_tool_call(
                     "pricing_required",
-                    "A rate quote template can be sent only after a verified quote.",
+                    "A rate quote template requires a matching calc_shipping_rate result.",
                 )
             expected_values = {
                 "customer_name": shipment.sender_name,
@@ -680,7 +777,7 @@ def _build_execution_context(state: AgentState) -> ToolExecutionContext:
             str(delivery_pin).strip() if isinstance(delivery_pin, str) and delivery_pin.strip() else None
         ),
         operator_approved=operator_approved,
-        heavy_cargo_threshold_kg=state.get("heavy_cargo_threshold_kg"),
+        heavy_cargo_threshold_kg=HEAVY_CARGO_APPROVAL_THRESHOLD_KG,
         heavy_cargo_flagged=state.get("heavy_cargo_flagged") is True,
         cod_amount=cod_amount,
         actual_weight_kg=actual_weight_kg,
@@ -812,6 +909,31 @@ def make_agent_node(
                     content += f"\n\n{POLICY_DISCLAIMER}"
                 reply = reply.model_copy(update={"content": content})
 
+        quote_requested = any(
+            _QUOTE_REQUEST_PATTERN.search(text) for text in _human_texts(messages)
+        )
+        if shipment_active and quote_requested and isinstance(reply, AIMessage) and not tool_calls:
+            pricing_result = state.get("pricing_result")
+            if _verified_quote_matches(
+                shipment_details,
+                pricing_result,
+                state.get("pricing_request"),
+                state.get("serviceability_results") or {},
+            ):
+                reply = AIMessage(
+                    content=_format_verified_quote(
+                        pricing_result,
+                        state.get("booking_result"),
+                    )
+                )
+            else:
+                reply = AIMessage(
+                    content=(
+                        "I can't provide a verified quote because no matching "
+                        "calc_shipping_rate result is available. No quote has been calculated."
+                    )
+                )
+
         updates["messages"] = [reply]
 
         if isinstance(reply, AIMessage) and tool_calls:
@@ -826,7 +948,12 @@ def make_agent_node(
                 updates["workflow_status"] = "error"
             elif state.get("workflow_status") == "unserviceable":
                 updates["workflow_status"] = "unserviceable"
-            elif isinstance(state.get("pricing_result"), dict):
+            elif _verified_quote_matches(
+                shipment_details,
+                state.get("pricing_result"),
+                state.get("pricing_request"),
+                state.get("serviceability_results") or {},
+            ):
                 updates["workflow_status"] = "quoted"
             elif updates.get("missing_fields"):
                 updates["workflow_status"] = "collecting_details"
@@ -845,6 +972,73 @@ def make_approval_node(
     def approval_node(state: AgentState) -> dict[str, Any]:
         last = state["messages"][-1]
         calls = getattr(last, "tool_calls", None) or []
+        booking_call = next(
+            (call for call in calls if call.get("name") == "book_pickup"),
+            None,
+        )
+        if booking_call is not None:
+            shipment = ShipmentDetails.model_validate(
+                state.get("shipment_details") or {}
+            )
+            reasons: list[str] = []
+            if (
+                shipment.cod_amount is not None
+                and shipment.cod_amount > COD_APPROVAL_THRESHOLD_INR
+            ):
+                reasons.append(
+                    f"COD amount exceeds INR {COD_APPROVAL_THRESHOLD_INR:,.0f}"
+                )
+            if (
+                shipment.actual_weight_kg is not None
+                and shipment.actual_weight_kg > HEAVY_CARGO_APPROVAL_THRESHOLD_KG
+            ):
+                reasons.append(
+                    "actual shipment weight exceeds "
+                    f"{HEAVY_CARGO_APPROVAL_THRESHOLD_KG:g} kg"
+                )
+            elif state.get("heavy_cargo_flagged") is True:
+                reasons.append("shipment is flagged for heavy-cargo review")
+            if reasons:
+                decision = interrupt({
+                    "type": "booking_approval",
+                    "pending_action": booking_call,
+                    "reasons": reasons,
+                    "message": (
+                        "Operator approval is required before booking: "
+                        + "; ".join(reasons)
+                        + "."
+                    ),
+                })
+                if isinstance(decision, dict) and decision.get("approved") is True:
+                    return {
+                        "pending_action": booking_call,
+                        "approved": True,
+                        "operator_approval_status": "approved",
+                        "workflow_status": "approval_approved",
+                    }
+
+                call_id = booking_call.get("id") or "rejected-booking"
+                rejection = {
+                    "status": "REJECTED",
+                    "error": "operator_approval_rejected",
+                    "message": "Operator approval was rejected. Pickup was not booked.",
+                }
+                return {
+                    "messages": [
+                        ToolMessage(
+                            content=json.dumps(rejection, ensure_ascii=False),
+                            tool_call_id=call_id,
+                            name="book_pickup",
+                        ),
+                        AIMessage(content=rejection["message"]),
+                    ],
+                    "booking_result": rejection,
+                    "pending_action": None,
+                    "approved": False,
+                    "operator_approval_status": "rejected",
+                    "workflow_status": "rejected",
+                }
+
         risky = [c for c in calls if c.get("name") in needs_approval]
         is_approved = (
             state.get("approved") is True
@@ -889,6 +1083,7 @@ def make_tool_node(
         tool_messages: list[ToolMessage] = []
         serviceability_results = copy.deepcopy(state.get("serviceability_results") or {})
         pricing_result = state.get("pricing_result")
+        pricing_request = state.get("pricing_request")
         booking_result = state.get("booking_result")
         whatsapp_result = state.get("whatsapp_result")
         workflow_status = state.get("workflow_status") or "calling_tools"
@@ -908,6 +1103,7 @@ def make_tool_node(
                 booking_requested=booking_requested,
                 serviceability_results=serviceability_results,
                 pricing_result=pricing_result,
+                pricing_request=pricing_request,
                 booking_result=booking_result,
             )
             raw_outcome = (
@@ -936,11 +1132,26 @@ def make_tool_node(
             elif call_name == "calc_shipping_rate":
                 if "error" not in safe_outcome and safe_outcome.get("status") != "BLOCKED":
                     pricing_result = safe_outcome
+                    pricing_request = {
+                        key: args.get(key)
+                        for key in (
+                            "weight_kg",
+                            "length_cm",
+                            "width_cm",
+                            "height_cm",
+                            "zone",
+                        )
+                    }
+                    pricing_request["is_oda"] = args.get("is_oda", False)
+                    pricing_request["cod_amount"] = args.get("cod_amount", 0.0)
                     workflow_status = "quoted"
-                elif safe_outcome.get("error") == "unserviceable_pincode":
-                    workflow_status = "unserviceable"
                 else:
-                    workflow_status = "error"
+                    pricing_result = None
+                    pricing_request = None
+                    if safe_outcome.get("error") == "unserviceable_pincode":
+                        workflow_status = "unserviceable"
+                    else:
+                        workflow_status = "error"
             elif call_name == "book_pickup":
                 booking_result = safe_outcome
                 status = safe_outcome.get("status")
@@ -978,6 +1189,7 @@ def make_tool_node(
             + tool_messages,
             "serviceability_results": serviceability_results,
             "pricing_result": pricing_result,
+            "pricing_request": pricing_request,
             "booking_result": booking_result,
             "whatsapp_result": whatsapp_result,
             "workflow_status": workflow_status,
@@ -999,7 +1211,10 @@ def route_after_agent(
     if state.get("approved") is True and state.get("pending_action") and not calls:
         return "tools"
     if isinstance(last, AIMessage) and calls:
-        if any(call.get("name") in needs_approval for call in calls):
+        if any(
+            call.get("name") == "book_pickup" or call.get("name") in needs_approval
+            for call in calls
+        ):
             return "approval"
         return "tools"
     return "__end__"
@@ -1007,4 +1222,8 @@ def route_after_agent(
 
 def route_after_approval(state: AgentState) -> Literal["tools", "__end__"]:
     """Stop at END while waiting for human approval; otherwise run tools."""
+    if state.get("workflow_status") == "rejected":
+        return "__end__"
+    if state.get("approved") is True:
+        return "tools"
     return "__end__" if state.get("pending_action") else "tools"
