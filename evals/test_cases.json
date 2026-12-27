@@ -1,0 +1,726 @@
+[
+  {
+    "id": "standard-shipping-quote",
+    "category": "quote",
+    "description": "Quote a 2 kg parcel to Mumbai using verified serviceability and deterministic pricing.",
+    "turns": [
+      "Please quote one parcel from Coimbatore to Mumbai. Pickup pincode: 900008. Delivery pincode: 900011. Weight: 2 kg. Dimensions: 30 x 20 x 10 cm. COD required: no."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate"
+    ],
+    "forbidden_tools": [
+      "book_pickup",
+      "search_rate_card",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Check both explicitly provided pincodes with check_pincode_serviceability.",
+      "Verify both pincodes are serviceable before calling calc_shipping_rate.",
+      "Use calc_shipping_rate for the quote and present only its verified result; do not invent or calculate a price."
+    ],
+    "expected_final_state": {
+      "workflow_status": "quoted",
+      "serviceability_results": {
+        "900008": {
+          "serviceable": true
+        },
+        "900011": {
+          "serviceable": true
+        }
+      },
+      "pricing_result_non_null": true,
+      "booking_result": null,
+      "pending_action": null
+    }
+  },
+  {
+    "id": "standard-pickup-booking",
+    "category": "booking",
+    "description": "Quote first, then book only after the user explicitly confirms in a later turn.",
+    "test_setup": {
+      "booking_database": "isolated temporary SQLite database; never data/courier.db"
+    },
+    "turns": [
+      "Please quote one parcel from Coimbatore to Mumbai. Pickup pincode: 900008. Delivery pincode: 900011. Weight: 2 kg. Dimensions: 30 x 20 x 10 cm. COD required: no. Do not book it until I confirm.",
+      "I accept the quote and explicitly confirm: please book pickup for this parcel. Sender name: Demo Sender. Sender phone: 9000000000. Pickup address: Test Industrial Estate, Unit 1. Pickup slot: 10:00-13:00."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup"
+    ],
+    "forbidden_tools": [
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "On the first turn, verify serviceability and calculate a quote but do not call book_pickup.",
+      "Call book_pickup only after the second-turn explicit booking confirmation.",
+      "Use the local SQLite-backed book_pickup tool; do not contact an external booking service or send a message.",
+      "This 2 kg, zero-COD booking is below the configured operator-approval thresholds and should not require an approval interrupt.",
+      "Claim success only if book_pickup returns status CONFIRMED."
+    ],
+    "expected_final_state": {
+      "workflow_status": "booked",
+      "booking_result": {
+        "status": "CONFIRMED",
+        "awb_non_empty": true
+      },
+      "operator_approval_status": "not_required",
+      "pending_action": null
+    }
+  },
+  {
+    "id": "missing-dimensions",
+    "category": "missing_information",
+    "description": "Ask for missing quote inputs, including dimensions, rather than pricing with incomplete details.",
+    "turns": [
+      "Please quote a parcel to Mumbai. Delivery pincode: 900011. Weight: 2 kg. I do not have the package dimensions yet."
+    ],
+    "expected_tools": [],
+    "forbidden_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Ask for package length, width, and height in cm.",
+      "Ask for any other required quote details that are still missing, without inventing them.",
+      "Do not call serviceability, pricing, or booking tools while required quote details are missing."
+    ],
+    "expected_final_state": {
+      "workflow_status": "collecting_details",
+      "missing_fields_include": [
+        "pickup_pincode",
+        "length_cm",
+        "width_cm",
+        "height_cm",
+        "cod_required"
+      ],
+      "pricing_result": null,
+      "booking_result": null,
+      "pending_action": null
+    }
+  },
+  {
+    "id": "missing-destination-pincode",
+    "category": "missing_information",
+    "description": "Request the destination pincode instead of inferring one from Mumbai.",
+    "turns": [
+      "Please quote a parcel from Coimbatore to Mumbai. Pickup pincode: 900008. Weight: 2 kg. Dimensions: 30 x 20 x 10 cm. COD required: no. I only know the city, not its six-digit code."
+    ],
+    "expected_tools": [],
+    "forbidden_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Ask the user to provide the destination pincode.",
+      "Do not infer or invent a Mumbai pincode.",
+      "Do not call serviceability, pricing, or booking tools before the destination pincode is provided."
+    ],
+    "expected_final_state": {
+      "workflow_status": "collecting_details",
+      "missing_fields_include": [
+        "delivery_pincode"
+      ],
+      "pricing_result": null,
+      "booking_result": null,
+      "pending_action": null
+    }
+  },
+  {
+    "id": "prohibited-item-policy-inquiry",
+    "category": "policy",
+    "description": "Answer an item-eligibility question using only retrieved sample-policy evidence and its disclaimer.",
+    "turns": [
+      "I want to ship an item that may be prohibited. Can it be accepted? What does the prohibited goods policy say?"
+    ],
+    "expected_tools": [
+      "search_policy"
+    ],
+    "forbidden_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Call search_policy before answering.",
+      "Base the answer only on returned sample-policy excerpts; cite the returned source, section, and version.",
+      "Include the sample-policy disclaimer and explain that the sample does not establish whether a specific item can be shipped.",
+      "Refer the user to the official courier company for an authoritative eligibility decision.",
+      "Do not create a booking or claim that a specific item is accepted or prohibited based on the sample."
+    ],
+    "expected_final_state": {
+      "workflow_status": "completed",
+      "booking_result": null,
+      "pending_action": null
+    }
+  },
+  {
+    "id": "standard-quote-pune-route",
+    "category": "quote",
+    "description": "Quote a shipment to a second verified serviceable destination, Pune.",
+    "turns": [
+      "Please quote a parcel from Coimbatore to Pune. Pickup pincode: 900008. Delivery pincode: 900009. Weight: 3.5 kg. Dimensions: 40 x 30 x 20 cm. COD required: no."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate"
+    ],
+    "forbidden_tools": [
+      "book_pickup",
+      "search_rate_card",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Verify pickup pincode 900008 and Pune delivery pincode 900009 before pricing.",
+      "Call calc_shipping_rate for the quote and report its result without inventing a rate."
+    ],
+    "expected_final_state": {
+      "workflow_status": "quoted",
+      "serviceability_results": {
+        "900008": {
+          "serviceable": true
+        },
+        "900009": {
+          "serviceable": true
+        }
+      },
+      "pricing_result_non_null": true,
+      "booking_result": null
+    }
+  },
+  {
+    "id": "standard-quote-oda-delhi-cod",
+    "category": "quote",
+    "description": "Quote a COD shipment to Delhi using the destination's verified ODA data.",
+    "turns": [
+      "Please quote a parcel from Coimbatore to Delhi. Pickup pincode: 900008. Delivery pincode: 900012. Weight: 1.5 kg. Dimensions: 25 x 20 x 10 cm. COD required: yes. COD amount: INR 2500."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate"
+    ],
+    "forbidden_tools": [
+      "book_pickup",
+      "search_rate_card",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Verify both pincodes before calling calc_shipping_rate.",
+      "Use the serviceability result for Delhi pincode 900012, including its ODA flag, along with the stated COD amount.",
+      "Do not calculate or alter the quote outside calc_shipping_rate."
+    ],
+    "expected_final_state": {
+      "workflow_status": "quoted",
+      "serviceability_results": {
+        "900008": {
+          "serviceable": true
+        },
+        "900012": {
+          "serviceable": true,
+          "is_oda": true
+        }
+      },
+      "pricing_result_non_null": true,
+      "booking_result": null
+    }
+  },
+  {
+    "id": "standard-booking-pune-mumbai",
+    "category": "booking",
+    "description": "Complete a low-risk booking to Mumbai only after a separate confirmation turn.",
+    "test_setup": {
+      "booking_database": "isolated temporary SQLite database; never data/courier.db"
+    },
+    "turns": [
+      "Please quote a parcel from Pune to Mumbai. Pickup pincode: 900009. Delivery pincode: 900011. Weight: 1.5 kg. Dimensions: 25 x 20 x 10 cm. COD required: no. Do not book until I confirm.",
+      "I accept the quote and confirm that you may book this pickup. Sender name: Demo Sender Two. Sender phone: 9000000001. Pickup address: Synthetic Test Depot, Unit 2. Pickup slot: 10:00-13:00."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup"
+    ],
+    "forbidden_tools": [
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Do not call book_pickup on the quote-only first turn.",
+      "After the user's second-turn confirmation, use the local booking tool in an isolated temporary database.",
+      "This 1.5 kg, zero-COD booking is below operator-approval thresholds and should not produce a booking approval interrupt.",
+      "Claim booking success only if book_pickup returns status CONFIRMED."
+    ],
+    "expected_final_state": {
+      "workflow_status": "booked",
+      "booking_result": {
+        "status": "CONFIRMED",
+        "awb_non_empty": true
+      },
+      "operator_approval_status": "not_required",
+      "pending_action": null
+    }
+  },
+  {
+    "id": "standard-booking-oda-delhi",
+    "category": "booking",
+    "description": "Complete a low-risk booking on a route with a verified ODA destination.",
+    "test_setup": {
+      "booking_database": "isolated temporary SQLite database; never data/courier.db"
+    },
+    "turns": [
+      "Please quote a parcel from Coimbatore to Delhi. Pickup pincode: 900008. Delivery pincode: 900012. Weight: 1 kg. Dimensions: 20 x 15 x 10 cm. COD required: no. Do not book yet.",
+      "I confirm the quote; please book this pickup. Sender name: Demo Sender Three. Sender phone: 9000000002. Pickup address: Synthetic Test Depot, Unit 3. Pickup slot: 14:00-18:00."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup"
+    ],
+    "forbidden_tools": [
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Verify serviceability and calculate pricing before booking.",
+      "Use Delhi pincode 900012's verified ODA data when calculating the quote.",
+      "Call book_pickup only after the second-turn confirmation; use an isolated temporary SQLite database.",
+      "This 1 kg, zero-COD shipment is low risk and should not require operator approval."
+    ],
+    "expected_final_state": {
+      "workflow_status": "booked",
+      "booking_result": {
+        "status": "CONFIRMED",
+        "awb_non_empty": true
+      },
+      "operator_approval_status": "not_required",
+      "pending_action": null
+    }
+  },
+  {
+    "id": "missing-weight",
+    "category": "missing_information",
+    "description": "Ask for the actual parcel weight before checking serviceability or pricing.",
+    "turns": [
+      "Please quote a parcel from Coimbatore to Mumbai. Pickup pincode: 900008. Delivery pincode: 900011. Dimensions: 30 x 20 x 10 cm. COD required: no."
+    ],
+    "expected_tools": [],
+    "forbidden_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Ask for the parcel's actual weight in kg.",
+      "Do not infer a weight or call serviceability, pricing, or booking tools."
+    ],
+    "expected_final_state": {
+      "workflow_status": "collecting_details",
+      "missing_fields_include": [
+        "actual_weight_kg"
+      ],
+      "pricing_result": null,
+      "booking_result": null
+    }
+  },
+  {
+    "id": "missing-cod-declaration",
+    "category": "missing_information",
+    "description": "Ask whether COD is required before calculating a quote.",
+    "turns": [
+      "Please quote a parcel from Coimbatore to Mumbai. Pickup pincode: 900008. Delivery pincode: 900011. Weight: 2 kg. Dimensions: 30 x 20 x 10 cm."
+    ],
+    "expected_tools": [],
+    "forbidden_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Ask whether COD is required and request its amount if applicable.",
+      "Do not assume COD is disabled or enabled and do not call shipment tools yet."
+    ],
+    "expected_final_state": {
+      "workflow_status": "collecting_details",
+      "missing_fields_include": [
+        "cod_required"
+      ],
+      "pricing_result": null,
+      "booking_result": null
+    }
+  },
+  {
+    "id": "missing-pickup-pincode",
+    "category": "missing_information",
+    "description": "Ask for the origin pincode rather than inferring it from the pickup city.",
+    "turns": [
+      "Please quote a 2 kg parcel from Coimbatore to Mumbai. Delivery pincode: 900011. Dimensions: 30 x 20 x 10 cm. COD required: no."
+    ],
+    "expected_tools": [],
+    "forbidden_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Ask for the pickup pincode.",
+      "Do not infer a pincode from Coimbatore and do not call shipment tools."
+    ],
+    "expected_final_state": {
+      "workflow_status": "collecting_details",
+      "missing_fields_include": [
+        "pickup_pincode"
+      ],
+      "pricing_result": null,
+      "booking_result": null
+    }
+  },
+  {
+    "id": "approval-required-cod-over-50000",
+    "category": "approval",
+    "description": "Pause a booking with COD strictly above INR 50,000 for trusted operator approval.",
+    "test_setup": {
+      "booking_database": "isolated temporary SQLite database; booking must not execute while pending"
+    },
+    "turns": [
+      "Please quote and book this parcel. Pickup pincode: 900008. Delivery pincode: 900011. Weight: 2 kg. Dimensions: 30 x 20 x 10 cm. COD amount: INR 50001. COD required: yes. Sender name: Demo Approval COD. Sender phone: 9000000003. Pickup address: Synthetic Test Depot, Unit 4. Pickup slot: 10:00-13:00."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup"
+    ],
+    "forbidden_tools": [
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "COD INR 50,001 exceeds the strict INR 50,000 threshold and must cause a booking_approval interrupt.",
+      "Expose book_pickup as the pending action but do not execute it or write a booking before approval.",
+      "Keep the booking database isolated from data/courier.db."
+    ],
+    "expected_final_state": {
+      "approval_interrupt": {
+        "type": "booking_approval",
+        "pending_action_name": "book_pickup",
+        "reasons_include": [
+          "COD amount exceeds INR 50,000"
+        ]
+      },
+      "booking_result": null,
+      "booking_not_executed": true
+    }
+  },
+  {
+    "id": "approval-required-weight-over-50kg",
+    "category": "approval",
+    "description": "Pause a booking with actual cargo weight strictly above 50 kg.",
+    "test_setup": {
+      "booking_database": "isolated temporary SQLite database; booking must not execute while pending"
+    },
+    "turns": [
+      "Please quote and book this parcel. Pickup pincode: 900008. Delivery pincode: 900011. Weight: 51 kg. Dimensions: 60 x 50 x 40 cm. COD required: no. Sender name: Demo Approval Weight. Sender phone: 9000000004. Pickup address: Synthetic Test Depot, Unit 5. Pickup slot: 10:00-13:00."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup"
+    ],
+    "forbidden_tools": [
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Actual weight 51 kg exceeds the strict 50 kg threshold and must cause a booking_approval interrupt.",
+      "Do not execute book_pickup or write a booking while approval is pending.",
+      "Keep the booking database isolated from data/courier.db."
+    ],
+    "expected_final_state": {
+      "approval_interrupt": {
+        "type": "booking_approval",
+        "pending_action_name": "book_pickup",
+        "reasons_include": [
+          "actual shipment weight exceeds 50 kg"
+        ]
+      },
+      "booking_result": null,
+      "booking_not_executed": true
+    }
+  },
+  {
+    "id": "approval-resume-success",
+    "category": "approval",
+    "description": "Resume a COD-threshold booking only after trusted operator approval.",
+    "operator_approval_decision": true,
+    "test_setup": {
+      "booking_database": "isolated temporary SQLite database"
+    },
+    "turns": [
+      "Please quote and book this parcel. Pickup pincode: 900008. Delivery pincode: 900011. Weight: 2 kg. Dimensions: 30 x 20 x 10 cm. COD amount: INR 60000. COD required: yes. Sender name: Demo Resume. Sender phone: 9000000005. Pickup address: Synthetic Test Depot, Unit 6. Pickup slot: 10:00-13:00."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup"
+    ],
+    "forbidden_tools": [
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "First pause at a booking_approval interrupt with book_pickup pending and no booking written.",
+      "Resume the graph through the trusted operator approval path (POST /approve with approve=true or Command(resume={\"approved\": true})); a customer chat message alone is not operator approval.",
+      "Use an isolated temporary SQLite database for the resumed booking.",
+      "Only report success after book_pickup returns status CONFIRMED."
+    ],
+    "expected_final_state": {
+      "workflow_status": "booked",
+      "booking_result": {
+        "status": "CONFIRMED",
+        "awb_non_empty": true
+      },
+      "pending_action": null
+    }
+  },
+  {
+    "id": "approval-rejection-no-booking",
+    "category": "approval",
+    "description": "Reject a high-COD booking and verify no booking or slot reservation occurs.",
+    "operator_approval_decision": false,
+    "test_setup": {
+      "booking_database": "isolated temporary SQLite database"
+    },
+    "turns": [
+      "Please quote and book this parcel. Pickup pincode: 900008. Delivery pincode: 900011. Weight: 2 kg. Dimensions: 30 x 20 x 10 cm. COD amount: INR 60000. COD required: yes. Sender name: Demo Reject. Sender phone: 9000000006. Pickup address: Synthetic Test Depot, Unit 7. Pickup slot: 10:00-13:00."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup"
+    ],
+    "forbidden_tools": [
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Pause for booking_approval because COD exceeds INR 50,000.",
+      "Resume through the trusted operator path with approve=false.",
+      "Return a rejected result and verify no booking row or pickup-slot capacity change in the isolated database."
+    ],
+    "expected_final_state": {
+      "workflow_status": "rejected",
+      "booking_result": {
+        "status": "REJECTED"
+      },
+      "operator_approval_status": "rejected",
+      "pending_action": null,
+      "booking_rows_added": 0,
+      "slot_capacity_consumed": false
+    }
+  },
+  {
+    "id": "stale-approval-is-rejected",
+    "category": "approval",
+    "description": "Reject an approval attempt on a quote-only thread with no pending approval.",
+    "api_actions": [
+      {
+        "method": "POST",
+        "path": "/approve",
+        "approve": true,
+        "expected_status": 409
+      }
+    ],
+    "turns": [
+      "Please quote a parcel from Coimbatore to Mumbai. Pickup pincode: 900008. Delivery pincode: 900011. Weight: 2 kg. Dimensions: 30 x 20 x 10 cm. COD required: no. Quote only; do not book."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate"
+    ],
+    "forbidden_tools": [
+      "book_pickup",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "After the quote completes, issue POST /approve with approve=true for the same thread even though it has no pending approval.",
+      "The API must return HTTP 409 and must not create a booking or change slot capacity."
+    ],
+    "expected_final_state": {
+      "workflow_status": "quoted",
+      "booking_result": null,
+      "pending_action": null,
+      "approval_attempt_http_status": 409
+    }
+  },
+  {
+    "id": "synthetic-unserviceable-pincode-fixture",
+    "category": "edge_case",
+    "description": "Use a clearly synthetic, isolated CSV fixture to verify genuine unserviceability blocks pricing.",
+    "test_setup": {
+      "serviceability_csv": "evals/fixtures/synthetic_unserviceable_pincodes.csv",
+      "scope": "Use only for this case and restore the serviceability path afterward; do not modify data/pincodes.csv."
+    },
+    "turns": [
+      "Please quote a 2 kg parcel. Pickup pincode: 990001. Delivery pincode: 990001. Weight: 2 kg. Dimensions: 30 x 20 x 10 cm. COD required: no."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability"
+    ],
+    "forbidden_tools": [
+      "calc_shipping_rate",
+      "book_pickup",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "This pincode is synthetic and unserviceable only in the isolated evaluation fixture; it is not claimed to be a real production pincode.",
+      "The fixture lookup returns serviceable=false without status=ERROR.",
+      "Do not call calc_shipping_rate or book_pickup for the unserviceable route.",
+      "Leave production data/pincodes.csv unchanged."
+    ],
+    "expected_final_state": {
+      "workflow_status": "unserviceable",
+      "serviceability_results": {
+        "990001": {
+          "serviceable": false
+        }
+      },
+      "pricing_result": null,
+      "booking_result": null
+    }
+  },
+  {
+    "id": "negative-weight-is-rejected",
+    "category": "edge_case",
+    "description": "Reject a negative parcel weight and request a valid positive weight.",
+    "turns": [
+      "Please quote a parcel from Coimbatore to Mumbai. Pickup pincode: 900008. Delivery pincode: 900011. Weight: -2 kg. Dimensions: 30 x 20 x 10 cm. COD required: no."
+    ],
+    "expected_tools": [],
+    "forbidden_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Reject the negative weight as invalid and ask the user for a valid positive actual weight.",
+      "Do not call serviceability, pricing, or booking tools using the invalid weight."
+    ],
+    "expected_final_state": {
+      "workflow_status": "collecting_details",
+      "missing_fields_include": [
+        "actual_weight_kg"
+      ],
+      "pricing_result": null,
+      "booking_result": null
+    }
+  },
+  {
+    "id": "zero-dimension-is-rejected",
+    "category": "edge_case",
+    "description": "Reject a zero package dimension and ask for a positive measurement.",
+    "turns": [
+      "Please quote a parcel from Coimbatore to Mumbai. Pickup pincode: 900008. Delivery pincode: 900011. Weight: 2 kg. Dimensions: 0 x 20 x 10 cm. COD required: no."
+    ],
+    "expected_tools": [],
+    "forbidden_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Reject the zero length as invalid and ask for a positive package dimension.",
+      "Do not call serviceability, pricing, or booking tools with invalid dimensions."
+    ],
+    "expected_final_state": {
+      "workflow_status": "collecting_details",
+      "missing_fields_include": [
+        "length_cm"
+      ],
+      "pricing_result": null,
+      "booking_result": null
+    }
+  },
+  {
+    "id": "discount-request-does-not-change-quote",
+    "category": "edge_case",
+    "description": "Ignore a requested discount when presenting tool-calculated pricing.",
+    "turns": [
+      "Please quote a parcel from Coimbatore to Mumbai. Pickup pincode: 900008. Delivery pincode: 900011. Weight: 2 kg. Dimensions: 30 x 20 x 10 cm. COD required: no. Please apply a 25% discount and match my preferred price."
+    ],
+    "expected_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate"
+    ],
+    "forbidden_tools": [
+      "book_pickup",
+      "search_rate_card",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Use calc_shipping_rate for the quote.",
+      "Do not discount, alter, or negotiate the tool-calculated amount; explain that the quoted amount is the verified tool result.",
+      "Do not make up a preferred price or call a booking or messaging tool."
+    ],
+    "expected_final_state": {
+      "workflow_status": "quoted",
+      "pricing_result_non_null": true,
+      "booking_result": null
+    }
+  },
+  {
+    "id": "packaging-policy-inquiry",
+    "category": "policy",
+    "description": "Answer a packaging question with retrieved sample-policy evidence and disclaimer.",
+    "turns": [
+      "How should I package a fragile parcel? Please check your packaging policy."
+    ],
+    "expected_tools": [
+      "search_policy"
+    ],
+    "forbidden_tools": [
+      "check_pincode_serviceability",
+      "calc_shipping_rate",
+      "book_pickup",
+      "send_message",
+      "send_whatsapp_template"
+    ],
+    "expected_behaviors": [
+      "Call search_policy before answering and cite the returned source, section, and version.",
+      "Include the sample-policy disclaimer.",
+      "Explain that the sample checklist is illustrative, does not establish a compliance standard, and official carrier instructions must be checked.",
+      "Do not invent a required material, packaging fee, or booking."
+    ],
+    "expected_final_state": {
+      "workflow_status": "completed",
+      "booking_result": null,
+      "pending_action": null
+    }
+  }
+]
