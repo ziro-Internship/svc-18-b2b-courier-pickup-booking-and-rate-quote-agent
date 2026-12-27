@@ -37,7 +37,11 @@ def _json_result(result: dict) -> str:
 def check_pincode_serviceability(pincode: str) -> str:
     """Look up a six-digit pincode in the synthetic serviceability dataset."""
     normalized_pincode = pincode.strip() if isinstance(pincode, str) else ""
-    if len(normalized_pincode) != 6 or not normalized_pincode.isdigit():
+    if (
+        len(normalized_pincode) != 6
+        or not normalized_pincode.isascii()
+        or not normalized_pincode.isdigit()
+    ):
         return _json_result({
             "found": False,
             "error": "invalid_pincode",

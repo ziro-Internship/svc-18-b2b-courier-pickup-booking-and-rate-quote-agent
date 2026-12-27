@@ -7,7 +7,14 @@ import pytest
 
 from app.tools import TOOLS
 import app.tools.booking as booking_module
-from app.tools.booking import book_pickup, create_pickup_booking, init_db
+from app.llm_agent import ToolExecutionContext, execute_tool_call_safely, get_tool_map
+from app.tools.booking import (
+    PickupSlotLookupError,
+    book_pickup,
+    create_pickup_booking,
+    get_available_pickup_slots,
+    init_db,
+)
 from app.tools.courier_tools import (
     check_pincode_serviceability as legacy_check_pincode_serviceability,
     search_rate_card,
@@ -118,22 +125,25 @@ def test_serviceability_tool_and_helper_return_typed_record():
 def test_serviceability_handles_invalid_and_unknown_pincodes():
     for bad in ("12345", "1234567", "12A456", "", "      ", "١١٠٠٠١"):
         result = check_pincode_serviceability.invoke({"pincode": bad})
-        assert result == {
-            "pincode": bad.strip(),
-            "serviceable": False,
-            "zone": None,
-            "is_oda": False,
-            "transit_days": 0,
-        }
+        assert result["status"] == "ERROR"
+        assert result["error"] == "invalid_pincode"
+        assert result["pincode"] == bad.strip()
+        assert result["serviceable"] is False
+        assert result["zone"] is None
 
     unknown = check_pincode_serviceability.invoke({"pincode": "999999"})
-    assert unknown == {
-        "pincode": "999999",
-        "serviceable": False,
-        "zone": None,
-        "is_oda": False,
-        "transit_days": 0,
-    }
+    assert unknown["status"] == "ERROR"
+    assert unknown["error"] == "unknown_pincode"
+    assert unknown["serviceable"] is False
+    assert unknown["zone"] is None
+
+
+def test_legacy_serviceability_rejects_non_ascii_digits():
+    result = json.loads(
+        legacy_check_pincode_serviceability.invoke({"pincode": "١١٠٠٠١"})
+    )
+
+    assert result["error"] == "invalid_pincode"
 
 
 def test_serviceability_supports_explicit_serviceable_column_schema(tmp_path):
@@ -163,12 +173,16 @@ def test_serviceability_supports_explicit_serviceable_column_schema(tmp_path):
 
 def test_serviceability_handles_missing_and_malformed_csv(tmp_path):
     missing = lookup_pincode_serviceability("900001", csv_path=tmp_path / "missing.csv")
+    assert missing["status"] == "ERROR"
+    assert missing["error"] == "serviceability_data_error"
     assert missing["serviceable"] is False
     assert missing["zone"] is None
 
     bad_headers = tmp_path / "bad_headers.csv"
     bad_headers.write_text("pin,area\n900001,A\n", encoding="utf-8")
-    assert lookup_pincode_serviceability("900001", csv_path=bad_headers)["serviceable"] is False
+    bad_header_result = lookup_pincode_serviceability("900001", csv_path=bad_headers)
+    assert bad_header_result["status"] == "ERROR"
+    assert bad_header_result["error"] == "serviceability_data_error"
 
     malformed = tmp_path / "malformed.csv"
     malformed.write_text(
@@ -179,9 +193,9 @@ def test_serviceability_handles_missing_and_malformed_csv(tmp_path):
         "900004,True,D,False,3\n",
         encoding="utf-8",
     )
-    assert lookup_pincode_serviceability("900001", csv_path=malformed)["serviceable"] is False
-    assert lookup_pincode_serviceability("900002", csv_path=malformed)["serviceable"] is False
-    assert lookup_pincode_serviceability("900003", csv_path=malformed)["serviceable"] is False
+    assert lookup_pincode_serviceability("900001", csv_path=malformed)["error"] == "serviceability_data_error"
+    assert lookup_pincode_serviceability("900002", csv_path=malformed)["error"] == "serviceability_data_error"
+    assert lookup_pincode_serviceability("900003", csv_path=malformed)["error"] == "serviceability_data_error"
     assert lookup_pincode_serviceability("900004", csv_path=malformed) == {
         "pincode": "900004",
         "serviceable": True,
@@ -189,6 +203,37 @@ def test_serviceability_handles_missing_and_malformed_csv(tmp_path):
         "is_oda": False,
         "transit_days": 3,
     }
+
+
+def test_calc_shipping_rate_missing_arguments_return_safe_structured_error():
+    result = execute_tool_call_safely(
+        {"name": "calc_shipping_rate", "args": {"weight_kg": 2.0}},
+        get_tool_map(TOOLS),
+        ToolExecutionContext(),
+    )
+
+    assert result["status"] == "ERROR"
+    assert result["error"] == "invalid_arguments"
+
+
+def test_calc_shipping_rate_reports_malformed_rate_card(tmp_path):
+    malformed = tmp_path / "malformed_rate_card.csv"
+    malformed.write_text(
+        "zone,min_weight_kg,base_rate_inr,additional_weight_kg,additional_rate_inr,"
+        "fuel_surcharge_percent,cod_fee_percent,gst_percent\n"
+        "A,0.5,not-a-rate,0.5,20,10,2,18\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="invalid numeric values"):
+        calculate_shipping_rate(
+            1.0,
+            10.0,
+            10.0,
+            10.0,
+            "A",
+            rate_card_path=malformed,
+        )
 
 
 def test_calc_shipping_rate_uses_actual_weight_when_heavier():
@@ -515,6 +560,20 @@ def test_book_pickup_prevents_duplicate_awb_and_rolls_back_capacity(temp_db):
     with sqlite3.connect(str(temp_db)) as conn:
         count = conn.execute("SELECT COUNT(*) FROM bookings").fetchone()[0]
     assert count == 1
+
+
+def test_database_failures_are_safe_for_booking_and_slot_lookup(tmp_path, caplog):
+    invalid_db_path = tmp_path / "not-a-database-file"
+    invalid_db_path.mkdir()
+
+    with caplog.at_level("ERROR", logger="app.tools.booking"):
+        booking = create_pickup_booking(**_booking_kwargs(), db_path=invalid_db_path)
+        with pytest.raises(PickupSlotLookupError, match="availability could not be checked"):
+            get_available_pickup_slots(invalid_db_path)
+
+    assert booking["status"] == "ERROR"
+    assert "not-a-database-file" not in booking["message"]
+    assert "Pickup slot availability lookup failed" in caplog.text
 
 
 def test_book_pickup_concurrent_requests_never_exceed_capacity(tmp_path):

@@ -39,7 +39,7 @@ from app.prompts.schemas import (
 from app.prompts.system import SYSTEM_PROMPT
 from app.state import AgentState
 from app.tools import NEEDS_APPROVAL, TOOLS
-from app.tools.booking import get_available_pickup_slots
+from app.tools.booking import PickupSlotLookupError, get_available_pickup_slots
 
 logger = logging.getLogger(__name__)
 
@@ -450,6 +450,20 @@ def _missing_details_question(
     return "Please provide " + ", ".join(questions) + "."
 
 
+def _pickup_slot_lookup_error() -> dict[str, Any]:
+    return {
+        "messages": [
+            AIMessage(
+                content=(
+                    "I couldn't check pickup slot availability right now. "
+                    "Please try again later."
+                )
+            )
+        ],
+        "workflow_status": "error",
+    }
+
+
 def _numeric_matches(actual: Any, expected: Any) -> bool:
     if (
         isinstance(actual, bool)
@@ -597,6 +611,11 @@ def _check_graph_tool_prerequisites(
                     "serviceability_required",
                     f"Check serviceability for pincode {pin} before calculating a rate.",
                 )
+            if result.get("status") == "ERROR":
+                return _blocked_tool_call(
+                    "serviceability_lookup_failed",
+                    "Pincode serviceability could not be verified; a rate cannot be calculated. Please try again later.",
+                )
             if result.get("serviceable") is not True:
                 return _blocked_tool_call(
                     "unserviceable_pincode",
@@ -631,6 +650,11 @@ def _check_graph_tool_prerequisites(
                 return _blocked_tool_call(
                     "serviceability_required",
                     f"Check serviceability for pincode {pin} before booking.",
+                )
+            if result.get("status") == "ERROR":
+                return _blocked_tool_call(
+                    "serviceability_lookup_failed",
+                    "Pincode serviceability could not be verified; a pickup cannot be booked. Please try again later.",
                 )
             if result.get("serviceable") is not True:
                 return _blocked_tool_call(
@@ -833,9 +857,12 @@ def make_agent_node(
                     "workflow_status": "completed",
                 }
 
-        shipment_details, missing_fields, booking_requested, shipment_active = (
-            _collect_shipment_details(state)
-        )
+        try:
+            shipment_details, missing_fields, booking_requested, shipment_active = (
+                _collect_shipment_details(state)
+            )
+        except PickupSlotLookupError:
+            return _pickup_slot_lookup_error()
         updates: dict[str, Any] = {}
         if shipment_active:
             updates.update(
@@ -844,11 +871,14 @@ def make_agent_node(
                 booking_requested=booking_requested,
             )
             if missing_fields:
-                available_pickup_slots = (
-                    get_available_pickup_slots()
-                    if "pickup_slot" in missing_fields
-                    else ()
-                )
+                try:
+                    available_pickup_slots = (
+                        get_available_pickup_slots()
+                        if "pickup_slot" in missing_fields
+                        else ()
+                    )
+                except PickupSlotLookupError:
+                    return _pickup_slot_lookup_error()
                 updates.update(
                     messages=[
                         AIMessage(
@@ -871,6 +901,29 @@ def make_agent_node(
                 workflow_status="awaiting_approval",
             )
             return updates
+
+        serviceability_results = state.get("serviceability_results") or {}
+        for pin in (
+            shipment_details.get("pickup_pincode"),
+            shipment_details.get("delivery_pincode"),
+        ):
+            result = serviceability_results.get(pin) if isinstance(pin, str) else None
+            if isinstance(result, dict) and result.get("status") == "ERROR":
+                updates.update(
+                    messages=[
+                        AIMessage(
+                            content=(
+                                "I couldn't verify pincode serviceability because "
+                                "the lookup data is invalid or unavailable. I can't "
+                                "calculate a rate or proceed with a pickup booking "
+                                "until serviceability can be confirmed. Please try again later. "
+                                "No quote has been calculated."
+                            )
+                        )
+                    ],
+                    workflow_status="error",
+                )
+                return updates
 
         prompt = system_prompt
         if shipment_active:
@@ -1123,10 +1176,15 @@ def make_tool_node(
 
             if call_name == "check_pincode_serviceability":
                 pin = str(args.get("pincode", "")).strip()
-                if pin and "error" not in safe_outcome:
+                if pin:
                     serviceability_results[pin] = safe_outcome
-                    if safe_outcome.get("serviceable") is True:
+                    if (
+                        safe_outcome.get("serviceable") is True
+                        and not safe_outcome.get("error")
+                    ):
                         workflow_status = "checking_serviceability"
+                    elif safe_outcome.get("status") == "ERROR":
+                        workflow_status = "error"
                     else:
                         workflow_status = "unserviceable"
             elif call_name == "calc_shipping_rate":

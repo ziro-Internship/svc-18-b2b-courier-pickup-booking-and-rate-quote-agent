@@ -6,6 +6,7 @@ overbooking.
 """
 from collections.abc import Callable
 from datetime import datetime, timezone
+import logging
 import math
 from pathlib import Path
 import re
@@ -14,6 +15,8 @@ from typing import Any
 import uuid
 
 from langchain_core.tools import tool
+
+logger = logging.getLogger(__name__)
 
 DB_PATH = Path(__file__).resolve().parents[2] / "data" / "courier.db"
 
@@ -24,6 +27,10 @@ DEFAULT_PICKUP_SLOTS: tuple[tuple[str, int, int, int], ...] = (
 
 _PHONE_CLEAN_RE = re.compile(r"[\s\-()]")
 _INDIAN_MOBILE_RE = re.compile(r"^(?:\+91|91)?([6-9]\d{9})$")
+
+
+class PickupSlotLookupError(RuntimeError):
+    """Raised when pickup slot availability cannot be checked safely."""
 
 
 def _generate_awb() -> str:
@@ -67,6 +74,18 @@ def _validate_number(value: Any, field_name: str, *, allow_zero: bool) -> float:
     if not allow_zero and numeric <= 0:
         raise ValueError(f"{field_name} must be greater than 0.")
     return numeric
+
+
+def _rollback_booking_transaction(
+    connection: sqlite3.Connection | None,
+    in_transaction: bool,
+) -> None:
+    if connection is None or not in_transaction:
+        return
+    try:
+        connection.execute("ROLLBACK")
+    except sqlite3.Error:
+        logger.exception("Could not roll back pickup booking transaction.")
 
 
 def init_db(db_path: Path | None = None, *, seed_default_slots: bool = True) -> Path:
@@ -133,6 +152,41 @@ def init_db(db_path: Path | None = None, *, seed_default_slots: bool = True) -> 
     return path
 
 
+def get_available_pickup_slots(db_path: Path | None = None) -> list[str]:
+    """Return configured pickup slots that are active and have remaining capacity.
+
+    This is an availability snapshot only; ``create_pickup_booking`` still
+    reserves capacity atomically when a booking is attempted.
+    """
+    conn = None
+    try:
+        path = init_db(db_path)
+        conn = sqlite3.connect(str(path), timeout=30.0)
+        rows = conn.execute(
+            """
+            SELECT slot_time
+            FROM pickup_slots
+            WHERE is_active = 1 AND booked_count < capacity
+            ORDER BY id
+            """
+        ).fetchall()
+        return [row[0] for row in rows]
+    except (OSError, sqlite3.Error):
+        logger.exception("Pickup slot availability lookup failed.")
+        raise PickupSlotLookupError(
+            "Pickup slot availability could not be checked."
+        ) from None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                logger.exception("Could not close pickup slot database connection.")
+                raise PickupSlotLookupError(
+                    "Pickup slot availability could not be checked."
+                ) from None
+
+
 def create_pickup_booking(
     sender_name: str,
     sender_phone: str,
@@ -177,13 +231,14 @@ def create_pickup_booking(
     except ValueError as exc:
         return {"status": "INVALID_INPUT", "message": str(exc)}
 
-    path = init_db(db_path)
     generate_awb = awb_generator or _generate_awb
 
-    conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
-    conn.execute("PRAGMA busy_timeout = 30000")
+    conn = None
     in_tx = False
     try:
+        path = init_db(db_path)
+        conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout = 30000")
         conn.execute("BEGIN IMMEDIATE")
         in_tx = True
 
@@ -280,25 +335,32 @@ def create_pickup_booking(
             "slot": clean_slot,
         }
     except sqlite3.IntegrityError:
-        if in_tx:
-            conn.execute("ROLLBACK")
+        logger.exception("Pickup booking failed due to a database constraint.")
+        _rollback_booking_transaction(conn, in_tx)
         return {
             "status": "ERROR",
             "message": "Could not create booking due to a duplicate AWB or database constraint.",
         }
     except sqlite3.Error:
-        if in_tx:
-            conn.execute("ROLLBACK")
+        logger.exception("Pickup booking database operation failed.")
+        _rollback_booking_transaction(conn, in_tx)
         return {
             "status": "ERROR",
             "message": "A database error occurred while creating the pickup booking.",
         }
     except Exception:
-        if in_tx:
-            conn.execute("ROLLBACK")
-        raise
+        logger.exception("Unexpected pickup booking failure.")
+        _rollback_booking_transaction(conn, in_tx)
+        return {
+            "status": "ERROR",
+            "message": "Could not create the pickup booking due to an unexpected error.",
+        }
     finally:
-        conn.close()
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                logger.exception("Could not close pickup booking database connection.")
 
 
 @tool

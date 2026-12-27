@@ -260,20 +260,21 @@ def test_pricing_blocked_before_and_after_failed_serviceability():
     )
     assert before_check["error"] == "serviceability_required"
 
-    # Check unknown pincode (unserviceable)
+    # An unknown pincode is a lookup error, not proof of non-serviceability.
     unserv = execute_tool_call_safely(
         {"name": "check_pincode_serviceability", "args": {"pincode": "999999"}},
         tool_map,
         ctx,
     )
     assert unserv["serviceable"] is False
+    assert unserv["status"] == "ERROR"
 
     after_fail = execute_tool_call_safely(
         {"name": "calc_shipping_rate", "args": rate_args},
         tool_map,
         ctx,
     )
-    assert after_fail["error"] == "unserviceable_pincode"
+    assert after_fail["error"] == "serviceability_lookup_failed"
 
     # Fresh context with exact matching serviceable synthetic pincode 900008 (Zone B, non-ODA)
     ok_ctx = ToolExecutionContext(pickup_pincode="900008", delivery_pincode="900008")
@@ -676,7 +677,7 @@ def test_failed_check_cannot_be_masked_by_later_unrelated_success():
         ctx,
     )
     assert blocked["status"] == "BLOCKED"
-    assert blocked["error"] == "unserviceable_pincode"
+    assert blocked["error"] == "serviceability_lookup_failed"
 
 
 def test_partial_shipment_context_blocks_pricing():

@@ -210,6 +210,15 @@ def _check_pricing_guardrail(
                         f"({pin}) before calc_shipping_rate."
                     ),
                 }
+            if record.get("status") == "ERROR":
+                return {
+                    "status": "BLOCKED",
+                    "error": "serviceability_lookup_failed",
+                    "message": (
+                        f"Cannot calculate a rate because serviceability for {label} "
+                        f"({pin}) could not be verified. Please try again later."
+                    ),
+                }
             if record.get("serviceable") is not True:
                 return {
                     "status": "BLOCKED",
@@ -240,6 +249,18 @@ def _check_pricing_guardrail(
             "status": "BLOCKED",
             "error": "serviceability_required",
             "message": "check_pincode_serviceability must run before calc_shipping_rate.",
+        }
+    if any(
+        entry.get("status") == "ERROR"
+        for entry in context.checked_pincodes.values()
+    ):
+        return {
+            "status": "BLOCKED",
+            "error": "serviceability_lookup_failed",
+            "message": (
+                "Cannot calculate a rate because pincode serviceability could not "
+                "be verified. Please try again later."
+            ),
         }
     if not all(entry.get("serviceable") is True for entry in context.checked_pincodes.values()):
         return {

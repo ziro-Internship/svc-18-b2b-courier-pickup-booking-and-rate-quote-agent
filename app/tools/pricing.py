@@ -6,12 +6,15 @@ in pure Python using ``decimal.Decimal``. The LLM must never perform these
 calculations itself.
 """
 import csv
+import logging
 import math
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
 from langchain_core.tools import tool
+
+logger = logging.getLogger(__name__)
 
 RATE_CARD_CSV_PATH = Path(__file__).resolve().parents[2] / "data" / "rate_card.csv"
 
@@ -62,6 +65,7 @@ def _load_zone_rate(zone: str, path: Path) -> dict[str, Decimal]:
             reader = csv.DictReader(handle)
             fieldnames = set(reader.fieldnames or [])
             if not _REQUIRED_COLUMNS.issubset(fieldnames):
+                logger.error("Rate card CSV is missing required columns.")
                 raise ValueError("The rate card dataset is missing required columns.")
             has_oda_col = "oda_charge_inr" in fieldnames
             has_min_cod_col = "min_cod_fee_inr" in fieldnames
@@ -69,15 +73,18 @@ def _load_zone_rate(zone: str, path: Path) -> dict[str, Decimal]:
             matches: list[dict[Any, Any]] = []
             for row in reader:
                 if None in row or any(value is None for value in row.values()):
+                    logger.error("Rate card CSV contains an incomplete record.")
                     raise ValueError("The rate card dataset contains a malformed row.")
                 if row["zone"].strip().upper() == zone:
                     matches.append(row)
-    except (OSError, UnicodeError, csv.Error) as exc:
-        raise ValueError(f"The rate card dataset could not be read: {exc}") from exc
+    except (OSError, UnicodeError, csv.Error):
+        logger.exception("Rate card CSV lookup failed.")
+        raise ValueError("The rate card dataset could not be read.") from None
 
     if not matches:
         raise ValueError(f"Zone '{zone}' was not found in the rate card.")
     if len(matches) > 1:
+        logger.error("Rate card CSV contains duplicate entries for zone %s.", zone)
         raise ValueError(f"The rate card contains duplicate entries for zone '{zone}'.")
 
     row = matches[0]
@@ -98,6 +105,7 @@ def _load_zone_rate(zone: str, path: Path) -> dict[str, Decimal]:
             ),
         }
     except (KeyError, InvalidOperation, ValueError) as exc:
+        logger.error("Rate card CSV contains invalid numeric values for zone %s.", zone)
         raise ValueError("The rate card contains invalid numeric values.") from exc
 
     if (

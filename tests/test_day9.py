@@ -8,6 +8,7 @@ from langgraph.types import Command
 
 from app.nodes import _booking_intent_from_text, _extract_details_from_text
 import app.tools.booking as booking_module
+import app.tools.serviceability as serviceability_module
 from app.graph import build_graph
 from app.prompts.system import SYSTEM_PROMPT
 from app.tools import TOOLS
@@ -198,6 +199,149 @@ def test_multiple_tool_calls_preserve_serviceability_before_pricing():
     assert result["serviceability_results"]["900008"]["serviceable"] is True
     assert result["pricing_result"]["total_inr"] == 150.57
     assert result["workflow_status"] == "quoted"
+
+
+def test_failed_pincode_lookup_blocks_pricing_and_unverified_llm_math(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        serviceability_module,
+        "PINCODES_CSV_PATH",
+        tmp_path / "missing-pincodes.csv",
+    )
+    llm = ScriptedLLM(
+        AIMessage(
+            content="",
+            tool_calls=[
+                _call("check_pincode_serviceability", {"pincode": "900008"}, "failed-pickup"),
+                _call("check_pincode_serviceability", {"pincode": "900008"}, "failed-delivery"),
+                _call(
+                    "calc_shipping_rate",
+                    {
+                        "weight_kg": 2.0,
+                        "length_cm": 20.0,
+                        "width_cm": 15.0,
+                        "height_cm": 10.0,
+                        "zone": "B",
+                        "is_oda": False,
+                        "cod_amount": 1200.0,
+                    },
+                    "failed-rate",
+                ),
+            ],
+        ),
+        AIMessage(content="Estimated shipping charge: INR 1.00."),
+    )
+    result = build_graph(llm=llm).invoke(
+        {
+            "messages": [
+                HumanMessage(content="I only want a rate quote.\n" + _quote_details(1200))
+            ]
+        },
+        _config("day13-failed-pincode-lookup"),
+    )
+
+    tool_messages = [
+        message
+        for message in result["messages"]
+        if isinstance(message, ToolMessage)
+    ]
+    blocked_pricing = json.loads(tool_messages[-1].content)
+    assert blocked_pricing["status"] == "BLOCKED"
+    assert blocked_pricing["error"] == "serviceability_lookup_failed"
+    assert result["serviceability_results"]["900008"]["status"] == "ERROR"
+    assert result["serviceability_results"]["900008"]["error"] == "serviceability_data_error"
+    assert result["pricing_result"] is None
+    assert result["workflow_status"] == "error"
+    assert "lookup data is invalid or unavailable" in result["messages"][-1].content
+    assert "No quote has been calculated" in result["messages"][-1].content
+    assert "INR 1.00" not in result["messages"][-1].content
+    assert len(llm.invocations) == 1
+
+
+def test_genuinely_unserviceable_pincode_is_not_a_lookup_error(tmp_path, monkeypatch):
+    csv_path = tmp_path / "pincodes.csv"
+    csv_path.write_text(
+        "pincode,city,state,zone,is_oda,transit_days\n"
+        "900008,Hyderabad,Telangana,B,False,0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(serviceability_module, "PINCODES_CSV_PATH", csv_path)
+    llm = ScriptedLLM(
+        AIMessage(
+            content="",
+            tool_calls=[
+                _call("check_pincode_serviceability", {"pincode": "900008"}, "unserviceable-pickup"),
+                _call("check_pincode_serviceability", {"pincode": "900008"}, "unserviceable-delivery"),
+                _call(
+                    "calc_shipping_rate",
+                    {
+                        "weight_kg": 2.0,
+                        "length_cm": 20.0,
+                        "width_cm": 15.0,
+                        "height_cm": 10.0,
+                        "zone": "B",
+                        "is_oda": False,
+                        "cod_amount": 1200.0,
+                    },
+                    "unserviceable-rate",
+                ),
+            ],
+        ),
+        AIMessage(content="This response should not be used as a quote."),
+    )
+    result = build_graph(llm=llm).invoke(
+        {
+            "messages": [
+                HumanMessage(content="I only want a rate quote.\n" + _quote_details(1200))
+            ]
+        },
+        _config("day13-genuinely-unserviceable-pincode"),
+    )
+
+    tool_messages = [
+        message
+        for message in result["messages"]
+        if isinstance(message, ToolMessage)
+    ]
+    blocked_pricing = json.loads(tool_messages[-1].content)
+    assert blocked_pricing["status"] == "BLOCKED"
+    assert blocked_pricing["error"] == "unserviceable_pincode"
+    assert result["serviceability_results"]["900008"]["serviceable"] is False
+    assert "status" not in result["serviceability_results"]["900008"]
+    assert result["pricing_result"] is None
+    assert result["workflow_status"] == "unserviceable"
+    assert "This response should not be used as a quote." not in result["messages"][-1].content
+
+
+def test_slot_database_failure_returns_customer_safe_graph_error(tmp_path, monkeypatch):
+    invalid_db_path = tmp_path / "not-a-database-file"
+    invalid_db_path.mkdir()
+    monkeypatch.setattr(booking_module, "DB_PATH", invalid_db_path)
+    llm = ScriptedLLM(AIMessage(content="This response should not be used."))
+    graph = build_graph(llm=llm)
+
+    result = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content=(
+                        "Please book a pickup.\n"
+                        + _complete_pickup_details(1200).rsplit(
+                            "\nPickup slot:", 1
+                        )[0]
+                    )
+                )
+            ]
+        },
+        _config("day13-slot-database-failure"),
+    )
+
+    assert result["workflow_status"] == "error"
+    assert "couldn't check pickup slot availability" in result["messages"][-1].content
+    assert str(invalid_db_path) not in result["messages"][-1].content
+    assert not llm.invocations
 
 
 def test_quote_only_request_still_calculates_shipping_price(tmp_path, monkeypatch):
