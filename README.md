@@ -29,6 +29,30 @@ python -m app.graph             # chat in the terminal
 uvicorn app.api:app --reload    # or run the API on http://localhost:8000
 ```
 
+## Channel webhook
+Send channel messages to `/webhook` with the channel's sender ID and message.
+The sender ID is used as the LangGraph thread ID, so the agent remembers each
+sender's conversation independently:
+```bash
+curl -X POST http://localhost:8000/webhook \
+  -H "Content-Type: application/json" \
+  -d "{\"sender_id\":\"customer-123\",\"message\":\"Hello, I need a courier quote\"}"
+```
+Example response:
+```json
+{
+  "reply": "Sure, please share the pickup and delivery pincodes, parcel weight, and dimensions.",
+  "pending_action": null
+}
+```
+An empty sender ID or message is rejected with HTTP 422. If a message triggers a
+human approval, the webhook returns the approval request; further messages from
+that sender receive HTTP 409 until approval is resolved. Pass the same sender ID
+as `thread_id` to `/approve`:
+```json
+{"thread_id": "customer-123", "approve": true}
+```
+
 ## Courier request details
 For a quote or pickup booking, provide missing details in labeled form so the
 graph can carry them across turns without guessing:

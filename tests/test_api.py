@@ -1,17 +1,161 @@
 import sqlite3
 
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
 import app.api as api_module
 import app.tools.booking as booking_module
 from app.graph import build_graph
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from app.llm import OfflineLLM
 from app.tools.booking import init_db
-from fastapi.testclient import TestClient
 
 client = TestClient(api_module.app)
 
 
+class EchoLLM:
+    def bind_tools(self, _tools):
+        return self
+
+    def invoke(self, messages):
+        human_messages = [
+            message.content
+            for message in messages
+            if isinstance(message, HumanMessage)
+        ]
+        previous = " | ".join(human_messages[:-1])
+        return AIMessage(content=f"received: {human_messages[-1]}; previous: {previous}")
+
+
 def test_health():
     assert client.get("/health").json() == {"ok": True}
+
+
+def test_webhook_returns_graph_response(monkeypatch):
+    monkeypatch.setattr(api_module, "graph", build_graph(llm=EchoLLM()))
+
+    response = client.post(
+        "/webhook",
+        json={"sender_id": "webhook-success", "message": "Hello"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "reply": "received: Hello; previous: ",
+        "pending_action": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"message": "Hello"},
+        {"sender_id": "webhook-invalid"},
+        {"sender_id": " ", "message": "Hello"},
+        {"sender_id": "webhook-invalid", "message": "  "},
+    ],
+)
+def test_webhook_rejects_missing_or_blank_fields(payload):
+    response = client.post("/webhook", json=payload)
+
+    assert response.status_code == 422
+
+
+def test_webhook_uses_separate_sender_threads(monkeypatch):
+    monkeypatch.setattr(api_module, "graph", build_graph(llm=EchoLLM()))
+
+    client.post(
+        "/webhook",
+        json={"sender_id": "webhook-sender-a", "message": "Pickup pincode: 900008"},
+    )
+    client.post(
+        "/webhook",
+        json={"sender_id": "webhook-sender-b", "message": "Delivery pincode: 900007"},
+    )
+
+    first_messages = api_module.graph.get_state(
+        {"configurable": {"thread_id": "webhook-sender-a"}}
+    ).values["messages"]
+    second_messages = api_module.graph.get_state(
+        {"configurable": {"thread_id": "webhook-sender-b"}}
+    ).values["messages"]
+    assert [
+        message.content
+        for message in first_messages
+        if isinstance(message, HumanMessage)
+    ] == ["Pickup pincode: 900008"]
+    assert [
+        message.content
+        for message in second_messages
+        if isinstance(message, HumanMessage)
+    ] == ["Delivery pincode: 900007"]
+
+
+def test_webhook_preserves_follow_up_conversation_memory(monkeypatch):
+    monkeypatch.setattr(api_module, "graph", build_graph(llm=EchoLLM()))
+    sender_id = "webhook-memory"
+
+    client.post(
+        "/webhook",
+        json={"sender_id": sender_id, "message": "Pickup pincode: 900008"},
+    )
+    response = client.post(
+        "/webhook",
+        json={"sender_id": sender_id, "message": "Weight: 2 kg"},
+    )
+
+    assert response.status_code == 200
+    assert "previous: Pickup pincode: 900008" in response.json()["reply"]
+    messages = api_module.graph.get_state(
+        {"configurable": {"thread_id": sender_id}}
+    ).values["messages"]
+    assert [message.content for message in messages if isinstance(message, HumanMessage)] == [
+        "Pickup pincode: 900008",
+        "Weight: 2 kg",
+    ]
+
+
+def test_webhook_does_not_continue_while_approval_is_pending(monkeypatch):
+    monkeypatch.setattr(api_module, "graph", build_graph(llm=OfflineLLM()))
+    sender_id = "webhook-approval"
+
+    initial = client.post(
+        "/webhook",
+        json={"sender_id": sender_id, "message": "send Ravi: your order is ready"},
+    )
+    assert initial.status_code == 200
+    assert initial.json()["pending_action"]["name"] == "send_message"
+
+    follow_up = client.post(
+        "/webhook",
+        json={"sender_id": sender_id, "message": "Actually, send a different message."},
+    )
+
+    assert follow_up.status_code == 409
+
+
+@pytest.mark.parametrize("failure_point", ["state", "invoke"])
+def test_webhook_hides_graph_exception_details(monkeypatch, failure_point):
+    class FailingGraph:
+        async def aget_state(self, _config):
+            if failure_point == "state":
+                raise RuntimeError("internal-secret")
+            return type("Snapshot", (), {"tasks": [], "values": {}})()
+
+        async def ainvoke(self, *_args, **_kwargs):
+            if failure_point == "invoke":
+                raise RuntimeError("internal-secret")
+            raise AssertionError("ainvoke should not run")
+
+    monkeypatch.setattr(api_module, "graph", FailingGraph())
+
+    response = client.post(
+        "/webhook",
+        json={"sender_id": "webhook-error", "message": "Hello"},
+    )
+
+    assert response.status_code == 500
+    assert "internal-secret" not in response.text
 
 
 def test_chat_and_approve(monkeypatch):

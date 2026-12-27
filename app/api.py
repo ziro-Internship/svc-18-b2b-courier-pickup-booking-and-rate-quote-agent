@@ -3,7 +3,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.graph import build_graph
 
@@ -15,6 +15,26 @@ graph = build_graph()
 class ChatIn(BaseModel):
     thread_id: str = Field(min_length=1, max_length=100)
     message: str = Field(min_length=1, max_length=4000)
+
+
+class WebhookIn(BaseModel):
+    sender_id: str = Field(min_length=1, max_length=100)
+    message: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("sender_id")
+    @classmethod
+    def sender_id_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("sender_id must not be blank")
+        return value
+
+    @field_validator("message")
+    @classmethod
+    def message_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("message must not be blank")
+        return value
 
 
 class ApproveIn(BaseModel):
@@ -51,6 +71,16 @@ def _graph_response(out: dict) -> dict:
     }
 
 
+def _approval_is_pending(snapshot) -> bool:
+    if _interrupt_requests(snapshot):
+        return True
+    values = snapshot.values
+    return (
+        isinstance(values.get("pending_action"), dict)
+        and values.get("operator_approval_status") == "pending"
+    )
+
+
 @app.post("/chat")
 def chat(body: ChatIn):
     config = {"configurable": {"thread_id": body.thread_id}}
@@ -60,6 +90,30 @@ def chat(body: ChatIn):
             detail="This thread is waiting for operator approval. Use /approve first.",
         )
     out = graph.invoke({"messages": [HumanMessage(content=body.message)]}, config)
+    return _graph_response(out)
+
+
+@app.post("/webhook")
+async def webhook(body: WebhookIn):
+    config = {"configurable": {"thread_id": body.sender_id}}
+    try:
+        snapshot = await graph.aget_state(config)
+        if _approval_is_pending(snapshot):
+            raise HTTPException(
+                status_code=409,
+                detail="This sender thread is waiting for operator approval. Use /approve first.",
+            )
+        out = await graph.ainvoke(
+            {"messages": [HumanMessage(content=body.message)]},
+            config,
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="The message could not be processed. Please try again later.",
+        ) from None
     return _graph_response(out)
 
 
