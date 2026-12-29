@@ -8,6 +8,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 import logging
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -19,6 +20,7 @@ from langchain_core.tools import tool
 logger = logging.getLogger(__name__)
 
 DB_PATH = Path(__file__).resolve().parents[2] / "data" / "courier.db"
+DB_PATH_ENV_VAR = "COURIER_DB_PATH"
 
 DEFAULT_PICKUP_SLOTS: tuple[tuple[str, int, int, int], ...] = (
     ("10:00-13:00", 10, 0, 1),
@@ -88,6 +90,21 @@ def _rollback_booking_transaction(
         logger.exception("Could not roll back pickup booking transaction.")
 
 
+def resolve_db_path(db_path: Path | None = None) -> Path:
+    """Resolve the SQLite booking database path.
+
+    Uses the explicit ``db_path`` when provided, otherwise the
+    ``COURIER_DB_PATH`` environment variable if set and non-blank, and falls
+    back to the default ``DB_PATH`` (``data/courier.db``).
+    """
+    if db_path is not None:
+        return Path(db_path)
+    env_path = os.getenv(DB_PATH_ENV_VAR, "").strip()
+    if env_path:
+        return Path(env_path)
+    return DB_PATH
+
+
 def init_db(db_path: Path | None = None, *, seed_default_slots: bool = True) -> Path:
     """Safely initialize SQLite tables without deleting or overwriting existing data.
 
@@ -95,13 +112,14 @@ def init_db(db_path: Path | None = None, *, seed_default_slots: bool = True) -> 
     ``seed_default_slots`` is True.
 
     Args:
-        db_path: Optional database path override; defaults to ``data/courier.db``.
+        db_path: Optional database path override; defaults to ``COURIER_DB_PATH``
+            when set, otherwise ``data/courier.db``.
         seed_default_slots: Whether to insert default synthetic slots when empty.
 
     Returns:
         Resolved path to the initialized SQLite database.
     """
-    path = Path(db_path) if db_path is not None else DB_PATH
+    path = resolve_db_path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     conn = sqlite3.connect(str(path), timeout=30.0)

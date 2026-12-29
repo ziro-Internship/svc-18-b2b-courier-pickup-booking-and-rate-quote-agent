@@ -943,7 +943,10 @@ def test_invalid_pincode_correction_is_not_replaced_by_stale_value():
     assert len(llm.invocations) == 1
 
 
-def test_complete_pickup_request_runs_all_tools_through_graph(tmp_path, monkeypatch):
+def test_explicit_notification_after_booking_uses_valid_template_parameters(
+    tmp_path,
+    monkeypatch,
+):
     db_path = tmp_path / "day9-bookings.db"
     init_db(db_path)
     monkeypatch.setattr(booking_module, "DB_PATH", db_path)
@@ -1019,7 +1022,10 @@ def test_complete_pickup_request_runs_all_tools_through_graph(tmp_path, monkeypa
         {
             "messages": [
                 HumanMessage(
-                    content="Please quote and book a courier pickup.\n"
+                    content=(
+                        "Please quote and book a courier pickup. "
+                        "After booking, send a WhatsApp confirmation notification.\n"
+                    )
                     + _complete_pickup_details(1200)
                 )
             ]
@@ -1056,6 +1062,125 @@ def test_complete_pickup_request_runs_all_tools_through_graph(tmp_path, monkeypa
         "send_whatsapp_template",
     } <= set(called_tools)
     assert result["messages"][-1].content.startswith("Pickup confirmed")
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 1
+
+
+def test_booking_without_notification_request_does_not_call_whatsapp(tmp_path, monkeypatch):
+    db_path = tmp_path / "day15-booking-without-whatsapp.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    llm = _booking_flow_llm(2.0, 1200)
+    graph = build_graph(llm=llm)
+
+    result = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content="Please quote and book a courier pickup.\n"
+                    + _complete_pickup_details(1200)
+                )
+            ]
+        },
+        _config("day15-booking-no-notification"),
+    )
+
+    tool_messages = [
+        message for message in result["messages"] if isinstance(message, ToolMessage)
+    ]
+    assert "Only call `send_whatsapp_template` when the user explicitly requests" in SYSTEM_PROMPT
+    assert not any(message.name == "send_whatsapp_template" for message in tool_messages)
+    assert result["booking_result"]["status"] == "CONFIRMED"
+    assert result["workflow_status"] == "booked"
+
+
+def test_invalid_whatsapp_parameters_do_not_retry_or_unbook_pickup(tmp_path, monkeypatch):
+    db_path = tmp_path / "day15-invalid-whatsapp.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    llm = _booking_flow_llm(2.0, 1200)
+
+    def invalid_notification(messages):
+        booking_message = next(
+            message
+            for message in reversed(messages)
+            if isinstance(message, ToolMessage) and message.name == "book_pickup"
+        )
+        booking = json.loads(booking_message.content)
+        return AIMessage(
+            content="",
+            tool_calls=[
+                _call(
+                    "send_whatsapp_template",
+                    {
+                        "recipient_phone": "9876543210",
+                        "template_name": "booking_confirmation",
+                        "parameters": {
+                            "customer_name": "Incorrect name",
+                            "booking_id": booking["booking_id"],
+                            "awb": booking["awb"],
+                            "slot": booking["slot"],
+                        },
+                    },
+                    "whatsapp-invalid",
+                )
+            ],
+        )
+
+    llm.responses[-1] = invalid_notification
+    llm.responses.append(
+        AIMessage(
+            content="",
+            tool_calls=[
+                _call(
+                    "send_whatsapp_template",
+                    {
+                        "recipient_phone": "9876543210",
+                        "template_name": "booking_confirmation",
+                        "parameters": {
+                            "customer_name": "Asha",
+                            "booking_id": 1,
+                            "awb": "synthetic-awb",
+                            "slot": "10:00-13:00",
+                        },
+                    },
+                    "whatsapp-retry",
+                )
+            ],
+        )
+    )
+    graph = build_graph(llm=llm)
+
+    result = graph.invoke(
+        {
+            "messages": [
+                HumanMessage(
+                    content=(
+                        "Please quote and book a courier pickup, then send a WhatsApp "
+                        "confirmation notification.\n"
+                        + _complete_pickup_details(1200)
+                    )
+                )
+            ]
+        },
+        _config("day15-invalid-whatsapp-no-retry"),
+    )
+
+    whatsapp_messages = [
+        message
+        for message in result["messages"]
+        if isinstance(message, ToolMessage) and message.name == "send_whatsapp_template"
+    ]
+    blocked = json.loads(whatsapp_messages[0].content)
+    assert len(whatsapp_messages) == 1
+    assert blocked["status"] == "BLOCKED"
+    assert blocked["error"] == "template_details_mismatch"
+    assert len(llm.invocations) == 4
+    assert len(llm.responses) == 1
+    assert result["booking_result"]["status"] == "CONFIRMED"
+    assert result["workflow_status"] == "booked"
+    assert result["whatsapp_result"]["status"] == "BLOCKED"
+    assert "no notification was sent" in result["messages"][-1].content.lower()
     with sqlite3.connect(str(db_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 1
 

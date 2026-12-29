@@ -195,6 +195,10 @@ def send_whatsapp_template(
     """Send a fixed transactional WhatsApp template notification (mock provider in dev).
 
     Allowed templates: ``booking_confirmation``, ``rate_quote``, ``tracking_update``.
+    Required ``parameters`` by template:
+    - ``booking_confirmation``: ``customer_name``, ``booking_id``, ``awb``, ``slot``
+    - ``rate_quote``: ``customer_name``, ``total_rate``, ``chargeable_weight``
+    - ``tracking_update``: ``customer_name``, ``awb``, ``shipment_status``
     Arbitrary message bodies are not permitted. Does not claim real delivery in mock mode.
     """
     return send_template_message(

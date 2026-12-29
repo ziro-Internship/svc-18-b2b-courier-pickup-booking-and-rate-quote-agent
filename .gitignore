@@ -19,3 +19,6 @@ venv/
 # Local output
 evals/report.md
 *.log
+
+# Local SQLite databases
+data/*.db

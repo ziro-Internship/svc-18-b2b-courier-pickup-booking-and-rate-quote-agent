@@ -31,6 +31,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from app.graph import build_graph
 from app.llm import OfflineLLM, get_llm
 from app.policies.index import POLICY_DISCLAIMER
+from app.tracing import flush_langfuse, with_langfuse_tracing
 from app.tools import TOOLS
 import app.tools.booking as booking_module
 import app.tools.messaging as messaging_module
@@ -835,7 +836,7 @@ def _run_case(case: dict[str, Any], llm: Any) -> dict[str, Any]:
                 for turn_index, turn in enumerate(case["turns"]):
                     out = graph.invoke(
                         {"messages": [HumanMessage(content=turn)]},
-                        config,
+                        with_langfuse_tracing(config),
                     )
                     phase = f"turn_{turn_index + 1}"
                     captured = _capture_messages(
@@ -1019,26 +1020,29 @@ def main(argv: list[str] | None = None) -> int:
 
     records: list[dict[str, Any]] = []
     private_values = _case_private_values(cases)
-    for case in cases:
-        skip_reason = _model_unavailable_reason(
-            case,
-            dry_run=args.dry_run,
-            llm=llm,
-            model_error=model_error,
-            google_key_configured=google_key_configured,
-        )
-        if skip_reason:
-            records.append(
-                {
-                    "id": case["id"],
-                    "category": case["category"],
-                    "status": "skipped",
-                    "skip_reason": skip_reason,
-                    "expected_behaviors": case["expected_behaviors"],
-                }
+    try:
+        for case in cases:
+            skip_reason = _model_unavailable_reason(
+                case,
+                dry_run=args.dry_run,
+                llm=llm,
+                model_error=model_error,
+                google_key_configured=google_key_configured,
             )
-            continue
-        records.append(_run_case(case, llm))
+            if skip_reason:
+                records.append(
+                    {
+                        "id": case["id"],
+                        "category": case["category"],
+                        "status": "skipped",
+                        "skip_reason": skip_reason,
+                        "expected_behaviors": case["expected_behaviors"],
+                    }
+                )
+                continue
+            records.append(_run_case(case, llm))
+    finally:
+        flush_langfuse()
 
     summary = _summary(records)
     output = _sanitize_results({

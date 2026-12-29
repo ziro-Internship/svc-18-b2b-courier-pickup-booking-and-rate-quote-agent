@@ -14,6 +14,7 @@ from app.tools.booking import (
     create_pickup_booking,
     get_available_pickup_slots,
     init_db,
+    resolve_db_path,
 )
 from app.tools.courier_tools import (
     check_pincode_serviceability as legacy_check_pincode_serviceability,
@@ -465,6 +466,35 @@ def test_init_db_is_non_destructive_and_seeds_once(temp_db):
     assert slot_count == 2
     assert booking_count == 1
     assert _slot_state(temp_db, "10:00-13:00")[1] == 1
+
+
+def test_booking_db_path_uses_env_var_and_creates_parent_dirs(tmp_path, monkeypatch):
+    env_db = tmp_path / "storage" / "nested" / "courier.db"
+    monkeypatch.setenv("COURIER_DB_PATH", str(env_db))
+
+    assert resolve_db_path() == env_db
+    result = create_pickup_booking(**_booking_kwargs())
+    assert result["status"] == "CONFIRMED"
+    assert env_db.exists()
+
+    with sqlite3.connect(str(env_db)) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM bookings").fetchone()[0]
+    assert count == 1
+
+
+def test_booking_db_path_defaults_when_env_var_unset_or_blank(tmp_path, monkeypatch):
+    default_db = tmp_path / "default_courier.db"
+    monkeypatch.setattr(booking_module, "DB_PATH", default_db)
+
+    monkeypatch.delenv("COURIER_DB_PATH", raising=False)
+    assert resolve_db_path() == default_db
+
+    monkeypatch.setenv("COURIER_DB_PATH", "   ")
+    assert resolve_db_path() == default_db
+
+    explicit_db = tmp_path / "explicit.db"
+    monkeypatch.setenv("COURIER_DB_PATH", str(tmp_path / "ignored.db"))
+    assert resolve_db_path(explicit_db) == explicit_db
 
 
 def test_book_pickup_creates_record_awb_and_increments_slot(temp_db):

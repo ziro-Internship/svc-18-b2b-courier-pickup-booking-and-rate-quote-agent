@@ -199,6 +199,31 @@ def _latest_policy_tool_message(messages: Sequence[Any]) -> ToolMessage | None:
     )
 
 
+def _failed_whatsapp_tool_status(messages: Sequence[Any]) -> str | None:
+    latest_ai_index = max(
+        (
+            index
+            for index, message in enumerate(messages)
+            if isinstance(message, AIMessage)
+        ),
+        default=-1,
+    )
+    for message in messages[latest_ai_index + 1:]:
+        if (
+            not isinstance(message, ToolMessage)
+            or message.name != "send_whatsapp_template"
+        ):
+            continue
+        try:
+            outcome = json.loads(message.content)
+        except (TypeError, json.JSONDecodeError):
+            return "UNKNOWN"
+        if not isinstance(outcome, dict) or outcome.get("status") != "SUCCESS":
+            status = outcome.get("status") if isinstance(outcome, dict) else None
+            return status if isinstance(status, str) else "UNKNOWN"
+    return None
+
+
 def _extract_labeled_text(text: str, pattern: str) -> str | None:
     match = re.search(rf"\b(?:{pattern})\s*[:=]\s*", text, re.IGNORECASE)
     if not match:
@@ -818,6 +843,23 @@ def make_agent_node(
 
     def agent_node(state: AgentState) -> dict[str, Any]:
         messages = state.get("messages") or []
+        failed_notification_status = _failed_whatsapp_tool_status(messages)
+        if failed_notification_status is not None:
+            booking_result = state.get("booking_result")
+            booking_confirmed = (
+                isinstance(booking_result, dict)
+                and booking_result.get("status") == "CONFIRMED"
+            )
+            prefix = "The pickup remains confirmed. " if booking_confirmed else ""
+            if failed_notification_status in {"BLOCKED", "INVALID_INPUT"}:
+                content = (
+                    prefix
+                    + "The WhatsApp notification did not pass validation; no notification was sent."
+                )
+            else:
+                content = prefix + "The WhatsApp notification could not be confirmed."
+            return {"messages": [AIMessage(content=content)]}
+
         policy_message = _latest_policy_tool_message(messages)
         policy_citations: list[str] = []
         if policy_message is not None:
@@ -1229,8 +1271,18 @@ def make_tool_node(
                 whatsapp_result = safe_outcome
                 if safe_outcome.get("status") == "SUCCESS":
                     workflow_status = "booked" if booking_result else "quoted"
-                else:
-                    workflow_status = "error"
+                elif (
+                    isinstance(booking_result, dict)
+                    and booking_result.get("status") == "CONFIRMED"
+                ):
+                    workflow_status = "booked"
+                elif _verified_quote_matches(
+                    shipment_details,
+                    pricing_result,
+                    pricing_request,
+                    serviceability_results,
+                ):
+                    workflow_status = "quoted"
             elif safe_outcome.get("status") == "ERROR":
                 workflow_status = "error"
             elif safe_outcome.get("status") == "BLOCKED":

@@ -2,6 +2,7 @@ import sqlite3
 
 import pytest
 from fastapi.testclient import TestClient
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 import app.api as api_module
@@ -11,6 +12,44 @@ from app.llm import OfflineLLM
 from app.tools.booking import init_db
 
 client = TestClient(api_module.app)
+TEST_WEBHOOK_SECRET = "test-webhook-secret-value"
+WEBHOOK_HEADERS = {"X-Webhook-Secret": TEST_WEBHOOK_SECRET}
+
+
+@pytest.fixture(autouse=True)
+def _set_webhook_secret(monkeypatch):
+    monkeypatch.setenv("WEBHOOK_SECRET", TEST_WEBHOOK_SECRET)
+
+
+def _mock_langfuse_api_helper(monkeypatch):
+    invocations = []
+    session_ids = {}
+
+    class TraceProbe(BaseCallbackHandler):
+        def __init__(self):
+            self.starts = 0
+
+        def on_chain_start(self, *args, **kwargs):
+            self.starts += 1
+
+    def attach(config):
+        traced_config = dict(config)
+        thread_id = traced_config["configurable"]["thread_id"]
+        session_id = session_ids.setdefault(
+            thread_id,
+            f"pseudonymous-session-{len(session_ids) + 1}",
+        )
+        traced_config["metadata"] = {
+            **traced_config.get("metadata", {}),
+            "langfuse_session_id": session_id,
+        }
+        handler = TraceProbe()
+        traced_config["callbacks"] = [handler]
+        invocations.append((traced_config, handler))
+        return traced_config
+
+    monkeypatch.setattr(api_module, "with_langfuse_tracing", attach)
+    return invocations
 
 
 class EchoLLM:
@@ -32,10 +71,12 @@ def test_health():
 
 
 def test_webhook_returns_graph_response(monkeypatch):
+    trace_invocations = _mock_langfuse_api_helper(monkeypatch)
     monkeypatch.setattr(api_module, "graph", build_graph(llm=EchoLLM()))
 
     response = client.post(
         "/webhook",
+        headers=WEBHOOK_HEADERS,
         json={"sender_id": "webhook-success", "message": "Hello"},
     )
 
@@ -44,6 +85,11 @@ def test_webhook_returns_graph_response(monkeypatch):
         "reply": "received: Hello; previous: ",
         "pending_action": None,
     }
+    assert len(trace_invocations) == 1
+    config, handler = trace_invocations[0]
+    assert config["configurable"]["thread_id"] == "webhook-success"
+    assert config["metadata"]["langfuse_session_id"] != "webhook-success"
+    assert handler.starts > 0
 
 
 @pytest.mark.parametrize(
@@ -56,9 +102,50 @@ def test_webhook_returns_graph_response(monkeypatch):
     ],
 )
 def test_webhook_rejects_missing_or_blank_fields(payload):
-    response = client.post("/webhook", json=payload)
+    response = client.post("/webhook", headers=WEBHOOK_HEADERS, json=payload)
 
     assert response.status_code == 422
+
+
+def test_webhook_rejects_missing_invalid_and_unconfigured_secret(monkeypatch):
+    called = False
+
+    class GuardedGraph:
+        async def aget_state(self, _config):
+            nonlocal called
+            called = True
+            return type("Snapshot", (), {"tasks": [], "values": {}})()
+
+        async def ainvoke(self, *_args, **_kwargs):
+            nonlocal called
+            called = True
+            raise AssertionError("graph must not run without valid webhook secret")
+
+    monkeypatch.setattr(api_module, "graph", GuardedGraph())
+    payload = {"sender_id": "webhook-auth", "message": "Hello"}
+
+    missing = client.post("/webhook", json=payload)
+    assert missing.status_code == 401
+    assert TEST_WEBHOOK_SECRET not in missing.text
+
+    invalid = client.post(
+        "/webhook",
+        headers={"X-Webhook-Secret": "wrong-secret"},
+        json=payload,
+    )
+    assert invalid.status_code == 401
+    assert TEST_WEBHOOK_SECRET not in invalid.text
+    assert "wrong-secret" not in invalid.text
+
+    monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
+    unconfigured = client.post("/webhook", headers=WEBHOOK_HEADERS, json=payload)
+    assert unconfigured.status_code == 401
+    assert TEST_WEBHOOK_SECRET not in unconfigured.text
+
+    monkeypatch.setenv("WEBHOOK_SECRET", "   ")
+    blank = client.post("/webhook", headers=WEBHOOK_HEADERS, json=payload)
+    assert blank.status_code == 401
+    assert called is False
 
 
 def test_webhook_uses_separate_sender_threads(monkeypatch):
@@ -66,10 +153,12 @@ def test_webhook_uses_separate_sender_threads(monkeypatch):
 
     client.post(
         "/webhook",
+        headers=WEBHOOK_HEADERS,
         json={"sender_id": "webhook-sender-a", "message": "Pickup pincode: 900008"},
     )
     client.post(
         "/webhook",
+        headers=WEBHOOK_HEADERS,
         json={"sender_id": "webhook-sender-b", "message": "Delivery pincode: 900007"},
     )
 
@@ -97,10 +186,12 @@ def test_webhook_preserves_follow_up_conversation_memory(monkeypatch):
 
     client.post(
         "/webhook",
+        headers=WEBHOOK_HEADERS,
         json={"sender_id": sender_id, "message": "Pickup pincode: 900008"},
     )
     response = client.post(
         "/webhook",
+        headers=WEBHOOK_HEADERS,
         json={"sender_id": sender_id, "message": "Weight: 2 kg"},
     )
 
@@ -121,6 +212,7 @@ def test_webhook_does_not_continue_while_approval_is_pending(monkeypatch):
 
     initial = client.post(
         "/webhook",
+        headers=WEBHOOK_HEADERS,
         json={"sender_id": sender_id, "message": "send Ravi: your order is ready"},
     )
     assert initial.status_code == 200
@@ -128,6 +220,7 @@ def test_webhook_does_not_continue_while_approval_is_pending(monkeypatch):
 
     follow_up = client.post(
         "/webhook",
+        headers=WEBHOOK_HEADERS,
         json={"sender_id": sender_id, "message": "Actually, send a different message."},
     )
 
@@ -151,6 +244,7 @@ def test_webhook_hides_graph_exception_details(monkeypatch, failure_point):
 
     response = client.post(
         "/webhook",
+        headers=WEBHOOK_HEADERS,
         json={"sender_id": "webhook-error", "message": "Hello"},
     )
 
@@ -159,6 +253,8 @@ def test_webhook_hides_graph_exception_details(monkeypatch, failure_point):
 
 
 def test_chat_and_approve(monkeypatch):
+    trace_invocations = _mock_langfuse_api_helper(monkeypatch)
+
     class ScriptedLLM:
         def bind_tools(self, _tools):
             return self
@@ -187,12 +283,21 @@ def test_chat_and_approve(monkeypatch):
     assert r["pending_action"]["name"] == "send_message"
     r = client.post("/approve", json={"thread_id": "api1", "approve": True}).json()
     assert "(demo) message to Asha" in r["reply"]
+    assert len(trace_invocations) == 2
+    configs = [config for config, _ in trace_invocations]
+    assert all(config["configurable"]["thread_id"] == "api1" for config in configs)
+    assert configs[0]["metadata"]["langfuse_session_id"] == configs[1]["metadata"][
+        "langfuse_session_id"
+    ]
+    assert all(len(config["callbacks"]) == 1 for config in configs)
+    assert all(handler.starts > 0 for _, handler in trace_invocations)
 
 
 def test_booking_approval_rejection_is_persisted_and_cannot_be_reapproved(
     tmp_path,
     monkeypatch,
 ):
+    trace_invocations = _mock_langfuse_api_helper(monkeypatch)
     db_path = tmp_path / "api-rejected-booking.db"
     init_db(db_path)
     monkeypatch.setattr(booking_module, "DB_PATH", db_path)
@@ -301,6 +406,16 @@ def test_booking_approval_rejection_is_persisted_and_cannot_be_reapproved(
             "SELECT booked_count FROM pickup_slots WHERE slot_time = ?",
             ("10:00-13:00",),
         ).fetchone()[0] == 0
+    assert len(trace_invocations) == 2
+    configs = [config for config, _ in trace_invocations]
+    assert all(
+        config["configurable"]["thread_id"] == thread_id
+        for config in configs
+    )
+    assert configs[0]["metadata"]["langfuse_session_id"] == configs[1]["metadata"][
+        "langfuse_session_id"
+    ]
+    assert all(len(config["callbacks"]) == 1 for config in configs)
 
     stale_approval = client.post(
         "/approve",

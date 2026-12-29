@@ -1,11 +1,15 @@
 """HTTP API for your agent (Day 12). Run: uvicorn app.api:app --reload"""
+import hmac
+import os
+
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
 from pydantic import BaseModel, Field, field_validator
 
 from app.graph import build_graph
+from app.tracing import with_langfuse_tracing
 
 load_dotenv()
 app = FastAPI(title="Agent API")
@@ -89,12 +93,27 @@ def chat(body: ChatIn):
             status_code=409,
             detail="This thread is waiting for operator approval. Use /approve first.",
         )
-    out = graph.invoke({"messages": [HumanMessage(content=body.message)]}, config)
+    out = graph.invoke(
+        {"messages": [HumanMessage(content=body.message)]},
+        with_langfuse_tracing(config),
+    )
     return _graph_response(out)
 
 
+def _verify_webhook_secret(provided_secret: str | None) -> None:
+    expected_secret = os.getenv("WEBHOOK_SECRET", "").strip()
+    if not expected_secret or not provided_secret:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if not hmac.compare_digest(provided_secret, expected_secret):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
 @app.post("/webhook")
-async def webhook(body: WebhookIn):
+async def webhook(
+    body: WebhookIn,
+    x_webhook_secret: str | None = Header(default=None, alias="X-Webhook-Secret"),
+):
+    _verify_webhook_secret(x_webhook_secret)
     config = {"configurable": {"thread_id": body.sender_id}}
     try:
         snapshot = await graph.aget_state(config)
@@ -105,7 +124,7 @@ async def webhook(body: WebhookIn):
             )
         out = await graph.ainvoke(
             {"messages": [HumanMessage(content=body.message)]},
-            config,
+            with_langfuse_tracing(config),
         )
     except HTTPException:
         raise
@@ -125,7 +144,10 @@ def approve(body: ApproveIn):
     if interruptions:
         request = interruptions[0]
         if request.get("type") == "booking_approval":
-            out = graph.invoke(Command(resume={"approved": body.approve}), config)
+            out = graph.invoke(
+                Command(resume={"approved": body.approve}),
+                with_langfuse_tracing(config),
+            )
             return _graph_response(out)
 
     values = snapshot.values
@@ -151,5 +173,5 @@ def approve(body: ApproveIn):
         return {"reply": "Okay, I won't do that.", "pending_action": None}
     # Run the waiting tool call, then let the agent answer.
     graph.update_state(config, {"approved": True}, as_node="agent")
-    out = graph.invoke(None, config)
+    out = graph.invoke(None, with_langfuse_tracing(config))
     return _graph_response(out)

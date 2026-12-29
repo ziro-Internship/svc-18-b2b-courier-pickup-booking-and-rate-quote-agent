@@ -1,0 +1,43 @@
+# Secrets and environment files
+.env
+.env.*
+*.env
+
+# Version control
+.git
+.gitignore
+.github
+
+# Virtual environments
+.venv
+venv
+
+# Python caches and bytecode
+__pycache__
+**/__pycache__
+*.py[cod]
+**/*.py[cod]
+.pytest_cache
+**/.pytest_cache
+*.egg-info
+
+# Tests and evaluations
+tests
+evals
+
+# Local SQLite database files (keep CSVs and policies in data/)
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+data/*.db
+
+# Logs
+*.log
+
+# IDE and OS configuration
+.vscode
+.idea
+.DS_Store
