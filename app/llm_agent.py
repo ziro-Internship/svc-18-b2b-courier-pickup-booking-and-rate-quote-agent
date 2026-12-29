@@ -35,6 +35,7 @@ load_dotenv()
 DEFAULT_MAX_ITERATIONS = 6
 _QUOTE_REQUEST_PATTERN = re.compile(
     r"\b(?:quote|rate\s+quote|shipping\s+(?:rate|price|cost)|"
+    r"courier\s+(?:rates?|prices?|costs?|charges?)|"
     r"price\s+estimate|rate\s+estimate)\b",
     re.IGNORECASE,
 )

@@ -6,7 +6,11 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.tools import tool
 from langgraph.types import Command
 
-from app.nodes import _booking_intent_from_text, _extract_details_from_text
+from app.nodes import (
+    _booking_intent_from_text,
+    _collect_shipment_details,
+    _extract_details_from_text,
+)
 import app.tools.booking as booking_module
 import app.tools.serviceability as serviceability_module
 from app.graph import build_graph
@@ -1391,3 +1395,23 @@ def test_tool_and_llm_errors_are_handled_without_leaking_tool_exception(caplog):
     assert error_logs[0].exc_info is not None
     assert "API key not valid" in caplog.text
     assert "Hello" not in error_logs[0].getMessage()
+
+def test_courier_rate_phrases_activate_quote_workflow():
+    phrases = [
+        "What is the courier rate for 2 kg to Delhi?",
+        "What is the courier price to Delhi?",
+        "What is the courier cost to Delhi?",
+        "What are the courier charges to Delhi?",
+        "Please quote a shipment.",
+        "What is the shipping rate?",
+        "Give me a rate estimate.",
+    ]
+    for message in phrases:
+        details, missing, booking_requested, shipment_active = (
+            _collect_shipment_details({
+                "messages": [HumanMessage(content=message)]
+            })
+        )
+        assert shipment_active is True, message
+        assert missing, message
+        assert booking_requested is False, message

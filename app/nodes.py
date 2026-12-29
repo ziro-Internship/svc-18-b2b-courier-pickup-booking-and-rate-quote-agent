@@ -113,6 +113,7 @@ _BOOKING_REQUEST_PATTERNS = (
 )
 _QUOTE_REQUEST_PATTERN = re.compile(
     r"\b(?:quote|rate\s+quote|shipping\s+(?:rate|price|cost)|"
+    r"courier\s+(?:rates?|prices?|costs?|charges?)|"
     r"price\s+estimate|rate\s+estimate)\b",
     re.IGNORECASE,
 )
