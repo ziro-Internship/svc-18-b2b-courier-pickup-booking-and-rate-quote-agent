@@ -70,7 +70,8 @@ _DIMENSIONS_PATTERN = re.compile(
 )
 _TEXT_FIELD_LABEL_PATTERN = re.compile(
     r"\b(?:sender\s+name|sender\s+phone(?:\s+number)?|pickup\s+address|"
-    r"requested\s+pickup\s+slot|pickup\s+slot)\s*[:=]",
+    r"requested\s+pickup\s+slot|pickup\s+slot)"
+    r"(?:\s*[:=]\s*|\s+(?:is|are)\s+|\s+)",
     re.IGNORECASE,
 )
 _BOOKING_REFUSAL_PATTERNS = (
@@ -226,20 +227,27 @@ def _failed_whatsapp_tool_status(messages: Sequence[Any]) -> str | None:
 
 
 def _extract_labeled_text(text: str, pattern: str) -> str | None:
-    match = re.search(rf"\b(?:{pattern})\s*[:=]\s*", text, re.IGNORECASE)
+    match = re.search(
+        rf"\b(?:{pattern})(?:\s*[:=]\s*|\s+(?:is|are)\s+|\s+)",
+        text,
+        re.IGNORECASE,
+    )
     if not match:
         return None
+
     next_label = _TEXT_FIELD_LABEL_PATTERN.search(text, match.end())
     value_end = next_label.start() if next_label else len(text)
     value = text[match.end():value_end].strip()
+
     value = re.split(
         r",?\s*(?=(?:pickup|delivery)\s+(?:pincode|pin)|"
         r"weight\s*[:=]|dimensions?\s*[:=]|COD\s*(?:amount)?\s*[:=])",
         value,
         maxsplit=1,
         flags=re.IGNORECASE,
-    )[0].strip().rstrip(",;.").strip()
-    return value or None
+    )[0].strip()
+
+    return value.rstrip(",;.").strip() or None
 
 
 def _extract_details_from_text(text: str) -> dict[str, Any]:
