@@ -1415,3 +1415,8 @@ def test_courier_rate_phrases_activate_quote_workflow():
         assert shipment_active is True, message
         assert missing, message
         assert booking_requested is False, message
+
+
+def test_extracts_weight_from_natural_parcel_phrase():
+    extracted = _extract_details_from_text("I need a rate quote for a 2 kg parcel.")
+    assert extracted["actual_weight_kg"] == 2.0

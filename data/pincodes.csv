@@ -29,3 +29,5 @@ pincode,city,state,zone,is_oda,transit_days
 900028,Jaipur,Rajasthan,D,False,3
 900029,Kochi,Kerala,E,True,6
 900030,Bhopal,Madhya Pradesh,C,True,2
+500081,Hyderabad,Telangana,A,False,3
+110001,New Delhi,Delhi,B,False,3

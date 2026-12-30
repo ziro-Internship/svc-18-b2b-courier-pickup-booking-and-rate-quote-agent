@@ -266,9 +266,15 @@ def _extract_details_from_text(text: str) -> dict[str, Any]:
         text,
         re.IGNORECASE,
     )
+    if not weight:
+        weight = re.search(
+            rf"\b{_NUMBER}\s*(?:kg|kgs|kilograms?)\s+(?:parcel|package)\b",
+            text,
+            re.IGNORECASE,
+        )
+
     if weight:
         extracted["actual_weight_kg"] = float(weight.group(1))
-
     dimensions = _DIMENSIONS_PATTERN.search(text)
     if dimensions:
         extracted.update(
