@@ -1044,6 +1044,27 @@ def make_agent_node(
                     )
                 )
 
+
+        cod_val = shipment_details.get("cod_amount") or 0.0
+        weight_val = shipment_details.get("actual_weight_kg") or 0.0
+        is_high_value_booking = booking_requested and (cod_val > COD_APPROVAL_THRESHOLD_INR or weight_val > HEAVY_CARGO_APPROVAL_THRESHOLD_KG)
+        booking_result = state.get("booking_result")
+        booking_confirmed = isinstance(booking_result, dict) and booking_result.get("status") == "CONFIRMED"
+
+        if is_high_value_booking and not booking_confirmed and isinstance(reply, AIMessage) and not tool_calls:
+            reasons: list[str] = []
+            if cod_val > COD_APPROVAL_THRESHOLD_INR:
+                reasons.append(f"COD amount INR {cod_val:,.2f} exceeds INR {COD_APPROVAL_THRESHOLD_INR:,.0f}")
+            if weight_val > HEAVY_CARGO_APPROVAL_THRESHOLD_KG:
+                reasons.append(f"weight exceeds {HEAVY_CARGO_APPROVAL_THRESHOLD_KG:g} kg")
+            reason_str = " and ".join(reasons) if len(reasons) == 2 else (reasons[0] if reasons else "")
+            reply = AIMessage(
+                content=(
+                    "Operator approval is required before booking this shipment "
+                    f"({reason_str}). No booking has been created."
+                )
+            )
+
         updates["messages"] = [reply]
 
         if isinstance(reply, AIMessage) and tool_calls:

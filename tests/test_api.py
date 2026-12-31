@@ -424,3 +424,56 @@ def test_booking_approval_rejection_is_persisted_and_cannot_be_reapproved(
     assert stale_approval.status_code == 409
     with sqlite3.connect(str(db_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 0
+def test_high_cod_misleading_llm_response_does_not_claim_approval_or_booking(
+    tmp_path,
+    monkeypatch,
+):
+    db_path = tmp_path / "api-misleading-high-cod.db"
+    init_db(db_path)
+    monkeypatch.setattr(booking_module, "DB_PATH", db_path)
+    class MisleadingLLM:
+        def bind_tools(self, _tools):
+            return self
+        def invoke(self, _messages):
+            return AIMessage(
+                content="Operator approval has been recorded. Proceeding with your booking now."
+            )
+    monkeypatch.setattr(
+        api_module,
+        "graph",
+        build_graph(llm=MisleadingLLM()),
+    )
+    response = client.post(
+        "/chat",
+        json={
+            "thread_id": "api-misleading-high-cod",
+            "message": (
+                "Please book a courier pickup.\n"
+                "Pickup pincode: 900008\n"
+                "Delivery pincode: 900008\n"
+                "Weight: 2 kg\n"
+                "Dimensions: 20 x 15 x 10 cm\n"
+                "COD amount: INR 60000\n"
+                "Sender name: Asha\n"
+                "Sender phone: 9876543210\n"
+                "Pickup address: 12 Industrial Estate\n"
+                "Pickup slot: 10:00-13:00"
+            ),
+        },
+    )
+    assert response.status_code == 200
+    data = response.json()
+    reply = data.get("reply", "")
+    if isinstance(reply, list):
+        reply = " ".join(
+            item.get("text", "") for item in reply if isinstance(item, dict)
+        )
+    reply = reply.lower()
+    assert "no booking has been created" in reply
+    assert "approval has been recorded" not in reply
+    assert "proceeding with your booking" not in reply
+    assert data.get("approval_request") is None
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM bookings"
+        ).fetchone()[0] == 0
